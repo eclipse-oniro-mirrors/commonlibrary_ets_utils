@@ -1600,6 +1600,7 @@ void Worker::StartExecuteInThread(napi_env env, const char* script)
     // check the path is vaild.
     if (!isBundle) {
         if (!PathHelper::CheckWorkerPath(env, script_, fileName_, isRelativePath_)) {
+            DealHostHandle();
             EraseWorker();
             HILOG_ERROR("worker:: the file path is invaild, can't find the file : %{public}s.", script);
             CloseHelp::DeletePointer(script, true);
@@ -1732,6 +1733,11 @@ void Worker::ExecuteInThread(const void* data)
         HILOG_ERROR("worker:: worker PrepareForWorkerInstance fail");
         worker->UpdateWorkerState(TERMINATED);
         HITRACE_HELPER_FINISH_TRACE;
+    }
+    Timer::ClearEnvironmentTimer(worker->workerEnv_);
+    uv_loop_t* workerLoop = worker->GetWorkerLoop();
+    if (workerLoop != nullptr) {
+        uv_run(workerLoop, UV_RUN_NOWAIT);
     }
     worker->ReleaseWorkerThreadContent();
     if (!worker->IsPublishWorkerOverSignal()) {
@@ -2226,6 +2232,7 @@ void Worker::PostMessageInner(MessageDataType data)
 {
     if (IsTerminated()) {
         HILOG_DEBUG("worker:: worker has been terminated when PostMessageInner.");
+        DeleteUnqueuedSerializationData(hostEnv_, data);
         return;
     }
     workerMessageQueue_.Enqueue(data);
@@ -2660,6 +2667,7 @@ void Worker::HandleUncaughtException(napi_value exception)
     {
         std::lock_guard<std::recursive_mutex> lock(liveStatusLock_);
         if (HostIsStop() || isHostEnvExited_) {
+            DeleteUnqueuedSerializationData(workerEnv_, data);
             return;
         }
         errorQueue_.Enqueue(data);
@@ -2700,6 +2708,7 @@ void Worker::PostMessageToHostInner(MessageDataType data)
 #endif
     } else {
         HILOG_ERROR("worker:: worker host engine is nullptr when PostMessageToHostInner.");
+        DeleteUnqueuedSerializationData(workerEnv_, data);
     }
 }
 
@@ -3165,6 +3174,7 @@ void Worker::HandleWorkerUncaughtException(napi_env env, napi_value exception)
     {
         std::lock_guard<std::recursive_mutex> lock(liveStatusLock_);
         if (HostIsStop() || isHostEnvExited_) {
+            DeleteUnqueuedSerializationData(workerEnv_, data);
             return;
         }
         exceptionQueue_.Enqueue(data);
@@ -3295,18 +3305,7 @@ void Worker::HostOnExitInner()
     }
 
     HILOG_DEBUG("worker:: worker received close signal");
-    {
-        std::lock_guard<std::recursive_mutex> lock(liveStatusLock_);
-#if defined(ENABLE_WORKER_EVENTHANDLER)
-        if ((!isMainThreadWorker_ || isLimitedWorker_) && !isHostEnvExited_) {
-            CloseHostHandle();
-        }
-#else
-        if (!isHostEnvExited_) {
-            CloseHostHandle();
-        }
-#endif
-    }
+    DealHostHandle();
     CloseHostCallback();
 }
 
@@ -3383,6 +3382,7 @@ void Worker::PostMessageToHostAtFrontInner(MessageDataType data, WorkerEventPrio
 #endif
     } else {
         HILOG_ERROR("worker:: worker host engine is nullptr when PostMessageToHostAtFrontInner.");
+        DeleteUnqueuedSerializationData(workerEnv_, data);
     }
 }
 
@@ -3462,5 +3462,27 @@ bool Worker::IsPostTaskAtFront(WorkerEventPriority priority)
     }
     std::lock_guard<std::mutex> lock(atFrontSetMutex_);
     return atFrontSet_.count(data) > 0;
+}
+
+void Worker::DealHostHandle()
+{
+    std::lock_guard<std::recursive_mutex> lock(liveStatusLock_);
+#if defined(ENABLE_WORKER_EVENTHANDLER)
+    if ((!isMainThreadWorker_ || isLimitedWorker_) && !isHostEnvExited_) {
+        CloseHostHandle();
+    }
+#else
+    if (!isHostEnvExited_) {
+        CloseHostHandle();
+    }
+#endif
+}
+
+void Worker::DeleteUnqueuedSerializationData(napi_env env, MessageDataType data)
+{
+    if (data == nullptr) {
+        return;
+    }
+    napi_delete_serialization_data(env, data);
 }
 } // namespace Commonlibrary::Concurrent::WorkerModule

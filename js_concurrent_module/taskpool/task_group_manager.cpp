@@ -69,6 +69,7 @@ void TaskGroupManager::ReleaseTaskGroupData(napi_env env, TaskGroup* group)
             delete group->currentGroupInfo_;
             group->currentGroupInfo_ = nullptr;
         }
+        group->ClearTimeoutTimer();
     }
     group->CancelPendingGroup(env);
 }

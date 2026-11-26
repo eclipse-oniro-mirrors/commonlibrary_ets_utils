@@ -15,6 +15,7 @@
 
 #include "test.h"
 
+#include <thread>
 #include <unistd.h>
 
 #include "async_runner.h"
@@ -36,6 +37,26 @@
 #include "worker.h"
 
 using namespace Commonlibrary::Concurrent::TaskPoolModule;
+
+static void TestTaskTimeoutCbShim(uv_timer_t* handle)
+{
+    NativeEngineTest::TaskTimeoutCallback(handle);
+}
+
+static void TestTaskGroupTimeoutCbShim(uv_timer_t* handle)
+{
+    NativeEngineTest::TaskGroupTimeoutCallback(handle);
+}
+
+static uv_timer_t* NewTimeoutTimerHandle(napi_env env)
+{
+    uv_loop_t* loop = NapiHelper::GetLibUV(env);
+    uv_update_time(loop);
+    uv_timer_t* handle = new uv_timer_t;
+    uv_timer_init(loop, handle);
+    return handle;
+}
+
 void GetSendableFunction(napi_env env, const char* str, napi_value& result)
 {
     napi_value instance = SendableUtils::CreateSendableInstance(env);
@@ -7646,7 +7667,7 @@ HWTEST_F(NativeEngineTest, TaskpoolTest360, testing::ext::TestSize.Level0)
     task->ClearTimeoutTimer();
     ASSERT_EQ(task->timer_, nullptr);
     task->timeout_ = 0;
-    task->timer_ = new uv_timer_t;
+    task->timer_ = new uv_timer_t();
     task->ClearTimeoutTimer();
     ASSERT_NE(task->timer_, nullptr);
     task->timer_ = nullptr;
@@ -7655,7 +7676,7 @@ HWTEST_F(NativeEngineTest, TaskpoolTest360, testing::ext::TestSize.Level0)
     ASSERT_EQ(task->timer_, nullptr);
 
     task->timeout_ = 1000;
-    task->timer_ = new uv_timer_t;
+    task->timer_ = new uv_timer_t();
     uv_loop_t* loop = NapiHelper::GetLibUV(env);
     uv_update_time(loop);
     uv_timer_init(loop, task->timer_);
@@ -8063,7 +8084,7 @@ HWTEST_F(NativeEngineTest, TaskpoolTest380, testing::ext::TestSize.Level0)
     ASSERT_EQ(group->timer_, nullptr);
 
     group->SetTimeout(0);
-    group->timer_ = new uv_timer_t;
+    group->timer_ = new uv_timer_t();
     group->ClearTimeoutTimer();
     ASSERT_NE(group->timer_, nullptr);
     group->timer_ = nullptr;
@@ -8074,7 +8095,7 @@ HWTEST_F(NativeEngineTest, TaskpoolTest380, testing::ext::TestSize.Level0)
 
     group->SetTimeout(1000);
     group->groupState_ = ExecuteState::WAITING;
-    group->timer_ = new uv_timer_t;
+    group->timer_ = new uv_timer_t();
     uv_loop_t* loop = NapiHelper::GetLibUV(env);
     uv_update_time(loop);
     uv_timer_init(loop, group->timer_);
@@ -8117,7 +8138,7 @@ HWTEST_F(NativeEngineTest, TaskpoolTest382, testing::ext::TestSize.Level0)
     ExceptionScope scope(env);
     TaskManager& taskManager = TaskManager::GetInstance();
 
-    uv_timer_t* handle = new uv_timer_t;
+    uv_timer_t* handle = NewTimeoutTimerHandle(env);
     Task* task = new Task();
     task->SetValid(false);
     taskManager.StoreTask(task);
@@ -8127,6 +8148,7 @@ HWTEST_F(NativeEngineTest, TaskpoolTest382, testing::ext::TestSize.Level0)
     bool flag = NativeEngineTest::TaskTimeoutCallback(handle);
     ASSERT_TRUE(flag);
 
+    handle = NewTimeoutTimerHandle(env);
     task->SetValid(true);
     task->taskState_ = ExecuteState::CANCELED;
     TaskTimeoutMessage* message2 = new TaskTimeoutMessage();
@@ -8135,6 +8157,7 @@ HWTEST_F(NativeEngineTest, TaskpoolTest382, testing::ext::TestSize.Level0)
     flag = NativeEngineTest::TaskTimeoutCallback(handle);
     ASSERT_TRUE(flag);
 
+    handle = NewTimeoutTimerHandle(env);
     task->taskState_ = ExecuteState::RUNNING;
     TaskTimeoutMessage* message3 = new TaskTimeoutMessage();
     message3->taskId = task->taskId_;
@@ -8142,6 +8165,7 @@ HWTEST_F(NativeEngineTest, TaskpoolTest382, testing::ext::TestSize.Level0)
     flag = NativeEngineTest::TaskTimeoutCallback(handle);
     ASSERT_TRUE(flag);
 
+    handle = NewTimeoutTimerHandle(env);
     TaskTimeoutMessage* message4 = new TaskTimeoutMessage();
     message4->taskId = task->taskId_;
     message4->env = task->env_;
@@ -8149,6 +8173,7 @@ HWTEST_F(NativeEngineTest, TaskpoolTest382, testing::ext::TestSize.Level0)
     flag = NativeEngineTest::TaskTimeoutCallback(handle);
     ASSERT_TRUE(flag);
 
+    handle = NewTimeoutTimerHandle(env);
     Task* task2 = new Task();
     task2->taskId_ = taskManager.CalculateTaskId(reinterpret_cast<uint64_t>(task2));
     TaskTimeoutMessage* message5 = new TaskTimeoutMessage();
@@ -8168,7 +8193,7 @@ HWTEST_F(NativeEngineTest, TaskpoolTest383, testing::ext::TestSize.Level0)
     ExceptionScope scope(env);
     TaskManager& taskManager = TaskManager::GetInstance();
 
-    uv_timer_t* handle = new uv_timer_t;
+    uv_timer_t* handle = NewTimeoutTimerHandle(env);
     Task* task = new Task();
     task->env_ = env;
     task->taskState_ = ExecuteState::RUNNING;
@@ -8184,6 +8209,7 @@ HWTEST_F(NativeEngineTest, TaskpoolTest383, testing::ext::TestSize.Level0)
     delete task->currentTaskInfo_;
     task->currentTaskInfo_ = nullptr;
 
+    handle = NewTimeoutTimerHandle(env);
     task->taskState_ = ExecuteState::WAITING;
     TaskTimeoutMessage* message2 = new TaskTimeoutMessage();
     message2->taskId = task->taskId_;
@@ -8192,6 +8218,7 @@ HWTEST_F(NativeEngineTest, TaskpoolTest383, testing::ext::TestSize.Level0)
     flag = NativeEngineTest::TaskTimeoutCallback(handle);
     ASSERT_TRUE(flag);
 
+    handle = NewTimeoutTimerHandle(env);
     TaskInfo* taskInfo2 = new TaskInfo(env);
     task->currentTaskInfo_ = taskInfo2;
     TaskTimeoutMessage* message3 = new TaskTimeoutMessage();
@@ -8211,7 +8238,7 @@ HWTEST_F(NativeEngineTest, TaskpoolTest383_2, testing::ext::TestSize.Level0)
     ExceptionScope scope(env);
     TaskManager& taskManager = TaskManager::GetInstance();
 
-    uv_timer_t* handle = new uv_timer_t;
+    uv_timer_t* handle = NewTimeoutTimerHandle(env);
     Task* task = new Task();
     task->env_ = env;
     taskManager.StoreTask(task);
@@ -8226,6 +8253,8 @@ HWTEST_F(NativeEngineTest, TaskpoolTest383_2, testing::ext::TestSize.Level0)
     taskManager.EnqueueTaskId(task->taskId_, Priority::IDLE);
     bool flag = NativeEngineTest::TaskTimeoutCallback(handle);
     ASSERT_TRUE(flag);
+    ASSERT_EQ(task->currentTaskInfo_, nullptr);
+    ASSERT_EQ(task->taskState_, ExecuteState::TIMEOUT);
     taskManager.RemoveTask(task->taskId_);
     handle = nullptr;
     delete task;
@@ -8335,7 +8364,7 @@ HWTEST_F(NativeEngineTest, TaskpoolTest387, testing::ext::TestSize.Level0)
     ExceptionScope scope(env);
     TaskGroupManager& taskGroupManager = TaskGroupManager::GetInstance();
 
-    uv_timer_t* handle = new uv_timer_t;
+    uv_timer_t* handle = NewTimeoutTimerHandle(env);
     TaskTimeoutMessage* message = new TaskTimeoutMessage();
     message->groupId = 382;
     handle->data = message;
@@ -8348,18 +8377,21 @@ HWTEST_F(NativeEngineTest, TaskpoolTest387, testing::ext::TestSize.Level0)
     group->groupState_ = ExecuteState::TIMEOUT;
     taskGroupManager.StoreTaskGroup(groupId, group);
 
+    handle = NewTimeoutTimerHandle(env);
     TaskTimeoutMessage* message2 = new TaskTimeoutMessage();
     message2->groupId = groupId;
     handle->data = message2;
     flag = NativeEngineTest::TaskGroupTimeoutCallback(handle);
     ASSERT_TRUE(flag);
 
+    handle = NewTimeoutTimerHandle(env);
     TaskTimeoutMessage* message3 = new TaskTimeoutMessage();
     message3->groupId = groupId;
     message3->env = env;
     handle->data = message3;
     flag = NativeEngineTest::TaskGroupTimeoutCallback(handle);
     ASSERT_TRUE(flag);
+    ASSERT_EQ(group->groupState_, ExecuteState::TIMEOUT);
     taskGroupManager.RemoveTaskGroup(groupId);
     delete group;
 }
@@ -8997,4 +9029,657 @@ HWTEST_F(NativeEngineTest, TaskpoolTest411, testing::ext::TestSize.Level0)
     napi_value exception = nullptr;
     napi_get_and_clear_last_exception(env, &exception);
     ASSERT_TRUE(exception == nullptr);
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest412, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    TaskManager& taskManager = TaskManager::GetInstance();
+
+    Task* task = new Task();
+    task->env_ = env;
+    taskManager.StoreTask(task);
+    uint32_t taskId = task->taskId_;
+    uv_loop_t* loop = NapiHelper::GetLibUV(env);
+    uv_timer_t* ownedHandle = new uv_timer_t;
+    uv_timer_init(loop, ownedHandle);
+    TaskTimeoutMessage* message = new TaskTimeoutMessage();
+    message->taskId = taskId;
+    message->env = env;
+    ownedHandle->data = message;
+    task->timer_ = ownedHandle;
+    NativeEngineTest::TaskTimeoutCallback(ownedHandle);
+    ASSERT_EQ(task->timer_, nullptr);
+    taskManager.RemoveTask(taskId);
+    delete task;
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest413, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    TaskGroupManager& taskGroupManager = TaskGroupManager::GetInstance();
+
+    TaskGroup* group = new TaskGroup();
+    uint64_t groupId = reinterpret_cast<uint64_t>(group);
+    group->groupId_ = groupId;
+    taskGroupManager.StoreTaskGroup(groupId, group);
+    uv_loop_t* loop = NapiHelper::GetLibUV(env);
+    uv_timer_t* ownedHandle = new uv_timer_t;
+    uv_timer_init(loop, ownedHandle);
+    TaskTimeoutMessage* message = new TaskTimeoutMessage();
+    message->groupId = groupId;
+    ownedHandle->data = message;
+    group->timer_ = ownedHandle;
+    bool flag = NativeEngineTest::TaskGroupTimeoutCallback(ownedHandle);
+    ASSERT_TRUE(flag);
+    ASSERT_EQ(group->timer_, nullptr);
+    taskGroupManager.RemoveTaskGroup(groupId);
+    delete group;
+
+    TaskGroup* group2 = new TaskGroup();
+    group2->SetTimeout(1000); // 1000: 1000ms
+    uv_timer_t* startedTimer = new uv_timer_t;
+    uv_timer_init(loop, startedTimer);
+    startedTimer->data = new TaskTimeoutMessage();
+    uv_timer_start(startedTimer, TestTaskGroupTimeoutCbShim, 10000, 0); // 10000: 10s
+    group2->timer_ = startedTimer;
+    group2->ClearTimeoutTimer();
+    ASSERT_EQ(group2->timer_, nullptr);
+    delete group2;
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest414, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    Task* task = new Task();
+    task->timeout_ = 1000;
+    uv_loop_t* loop = NapiHelper::GetLibUV(env);
+    uv_timer_t* startedTimer = new uv_timer_t;
+    uv_timer_init(loop, startedTimer);
+    startedTimer->data = new TaskTimeoutMessage();
+    uv_timer_start(startedTimer, TestTaskTimeoutCbShim, 10000, 0); // 10000: 10s
+    task->timer_ = startedTimer;
+    task->ClearTimeoutTimer();
+    ASSERT_EQ(task->timer_, nullptr);
+    delete task;
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest415, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    TaskManager& taskManager = TaskManager::GetInstance();
+    uv_loop_t* loop = NapiHelper::GetLibUV(env);
+    uv_update_time(loop);
+
+    uv_timer_t* handle = new uv_timer_t;
+    uv_timer_init(loop, handle);
+    napi_value global = NapiHelper::CreateObject(env);
+    auto napiTask = GeneratorTask(env, global);
+    Task* task = nullptr;
+    napi_unwrap(env, napiTask, reinterpret_cast<void**>(&task));
+    task->taskState_ = ExecuteState::DELAYED;
+    TaskMessage* taskMessage = new TaskMessage();
+    taskMessage->taskId = task->taskId_;
+    handle->data = taskMessage;
+    NativeEngineTest::DelayTask(handle);
+    ASSERT_EQ(task->taskState_, ExecuteState::WAITING);
+    ASSERT_TRUE(task->IsWaitingState());
+    ASSERT_TRUE(taskManager.EraseWaitingTaskId(task->taskId_, Priority::DEFAULT));
+
+    uv_timer_t* handle2 = new uv_timer_t;
+    uv_timer_init(loop, handle2);
+    task->taskState_ = ExecuteState::RUNNING;
+    TaskMessage* taskMessage2 = new TaskMessage();
+    taskMessage2->taskId = task->taskId_;
+    handle2->data = taskMessage2;
+    NativeEngineTest::DelayTask(handle2);
+    ASSERT_EQ(task->taskState_, ExecuteState::RUNNING);
+    ASSERT_FALSE(taskManager.EraseWaitingTaskId(task->taskId_, Priority::DEFAULT));
+    taskManager.RemoveTask(task->taskId_);
+
+    uv_timer_t* handle3 = new uv_timer_t;
+    uv_timer_init(loop, handle3);
+    Task* rawTask = new Task();
+    rawTask->env_ = env;
+    rawTask->taskState_ = ExecuteState::RUNNING;
+    taskManager.StoreTask(rawTask);
+    TaskMessage* taskMessage3 = new TaskMessage();
+    taskMessage3->taskId = rawTask->taskId_;
+    handle3->data = taskMessage3;
+    NativeEngineTest::DelayTask(handle3);
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_EQ(exception, nullptr);
+    ASSERT_EQ(rawTask->taskState_, ExecuteState::RUNNING);
+    taskManager.RemoveTask(rawTask->taskId_);
+    delete rawTask;
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest416, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    uv_loop_t* loop = NapiHelper::GetLibUV(env);
+    uv_update_time(loop);
+
+    uv_timer_t* handle = new uv_timer_t;
+    uv_timer_init(loop, handle);
+    TaskMessage* taskMessage = new TaskMessage();
+    taskMessage->taskId = 0xFFFFFFFF; // 0xFFFFFFFF: taskId
+    handle->data = taskMessage;
+    NativeEngineTest::DelayTask(handle);
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_EQ(exception, nullptr);
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest417, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    Task* task = new Task();
+    task->taskId_ = TaskManager::GetInstance().CalculateTaskId(reinterpret_cast<uint64_t>(task));
+    task->SetTimeout(100); // 100: 100ms
+
+    std::thread workerThread([&env, &task] {
+        NativeEngineTest::TriggerTaskTimeoutTimer(env, task);
+    });
+    workerThread.join();
+    ASSERT_NE(task->timer_, nullptr);
+    ASSERT_EQ(uv_is_active(reinterpret_cast<uv_handle_t*>(task->timer_)), 1);
+
+    task->ClearTimeoutTimer();
+    ASSERT_EQ(task->timer_, nullptr);
+    delete task;
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest418, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    TaskManager& taskManager = TaskManager::GetInstance();
+    uv_loop_t* loop = NapiHelper::GetLibUV(env);
+    uv_update_time(loop);
+
+    Task* task = new Task();
+    task->env_ = env;
+    napi_value refValue = NapiHelper::CreateObject(env);
+    task->taskRef_ = NapiHelper::CreateReference(env, refValue, 2);
+    taskManager.StoreTask(task);
+    TaskInfo* taskInfo = new TaskInfo(env);
+    taskInfo->priority = Priority::DEFAULT;
+    NapiHelper::CreatePromise(env, &taskInfo->deferred);
+    task->currentTaskInfo_ = taskInfo;
+    taskManager.EnqueueTaskId(task->taskId_, Priority::DEFAULT);
+    uv_timer_t* handle = new uv_timer_t;
+    uv_timer_init(loop, handle);
+    TaskTimeoutMessage* message = new TaskTimeoutMessage();
+    message->taskId = task->taskId_;
+    message->env = env;
+    handle->data = message;
+    NativeEngineTest::TaskTimeoutCallback(handle);
+    ASSERT_EQ(task->taskState_, ExecuteState::TIMEOUT);
+    napi_delete_reference(env, task->taskRef_);
+    task->taskRef_ = nullptr;
+    taskManager.RemoveTask(task->taskId_);
+    delete task;
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest419, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    TaskManager& taskManager = TaskManager::GetInstance();
+    uv_loop_t* loop = NapiHelper::GetLibUV(env);
+    uv_update_time(loop);
+
+    Task* task = new Task();
+    task->env_ = env;
+    taskManager.StoreTask(task);
+    TaskInfo* taskInfo = new TaskInfo(env);
+    taskInfo->priority = Priority::DEFAULT;
+    NapiHelper::CreatePromise(env, &taskInfo->deferred);
+    task->currentTaskInfo_ = taskInfo;
+    uv_timer_t* handle = new uv_timer_t;
+    uv_timer_init(loop, handle);
+    TaskTimeoutMessage* message = new TaskTimeoutMessage();
+    message->taskId = task->taskId_;
+    message->env = env;
+    handle->data = message;
+    NativeEngineTest::TaskTimeoutCallback(handle);
+    ASSERT_NE(task->currentTaskInfo_, nullptr);
+    ASSERT_EQ(task->taskState_, ExecuteState::TIMEOUT);
+    delete task->currentTaskInfo_;
+    task->currentTaskInfo_ = nullptr;
+    taskManager.RemoveTask(task->taskId_);
+    delete task;
+
+    Task* task2 = new Task();
+    task2->env_ = env;
+    taskManager.StoreTask(task2);
+    uv_timer_t* handle2 = new uv_timer_t;
+    uv_timer_init(loop, handle2);
+    TaskTimeoutMessage* message2 = new TaskTimeoutMessage();
+    message2->taskId = task2->taskId_;
+    message2->env = env;
+    handle2->data = message2;
+    NativeEngineTest::TaskTimeoutCallback(handle2);
+    ASSERT_EQ(task2->taskState_, ExecuteState::TIMEOUT);
+    taskManager.RemoveTask(task2->taskId_);
+    delete task2;
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest420, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    uv_loop_t* loop = NapiHelper::GetLibUV(env);
+    uv_update_time(loop);
+
+    TaskGroup* group = new TaskGroup();
+    group->SetTimeout(1000); // 1000: 1s
+    group->groupState_ = ExecuteState::TIMEOUT;
+    uv_timer_t* startedTimer = new uv_timer_t;
+    uv_timer_init(loop, startedTimer);
+    group->timer_ = startedTimer;
+    group->ClearTimeoutTimer();
+    ASSERT_EQ(group->timer_, startedTimer);
+    group->timer_ = nullptr;
+    uv_close(reinterpret_cast<uv_handle_t*>(startedTimer), [](uv_handle_t* handle) {
+        delete reinterpret_cast<uv_timer_t*>(handle);
+    });
+
+    group->groupState_ = ExecuteState::WAITING;
+    uv_timer_t* startedTimer2 = new uv_timer_t;
+    uv_timer_init(loop, startedTimer2);
+    startedTimer2->data = new TaskTimeoutMessage();
+    group->timer_ = startedTimer2;
+    group->ClearTimeoutTimer();
+    ASSERT_EQ(group->timer_, nullptr);
+    delete group;
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest421, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    Task* task = new Task();
+    task->taskState_ = ExecuteState::ENDING;
+    ASSERT_FALSE(task->UpdateTaskStateToTimeout());
+    ASSERT_EQ(task->taskState_, ExecuteState::ENDING);
+    task->taskState_ = ExecuteState::DELAYED;
+    ASSERT_FALSE(task->UpdateTaskStateToTimeout());
+    ASSERT_EQ(task->taskState_, ExecuteState::DELAYED);
+    task->taskState_ = ExecuteState::RUNNING;
+    ASSERT_TRUE(task->UpdateTaskStateToTimeout());
+    ASSERT_EQ(task->taskState_, ExecuteState::TIMEOUT);
+    delete task;
+}
+
+namespace {
+struct TestSeqRunnerIdHolder {
+    uint64_t seqRunnerId = 0;
+};
+
+static napi_value TestRemoveSeqRunnerOnSerialize(napi_env env, napi_callback_info info)
+{
+    void* data = nullptr;
+    napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data);
+    if (data != nullptr) {
+        NativeEngineTest::RemoveRunner(static_cast<TestSeqRunnerIdHolder*>(data)->seqRunnerId);
+    }
+    napi_value result = nullptr;
+    GetSendableFunction(env, "foo", result);
+    return result;
+}
+} // namespace
+
+HWTEST_F(NativeEngineTest, TaskpoolTest422, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    const uint32_t unregisteredTaskId = 987654321; // 987654321: taskId
+    ASSERT_EQ(TaskManager::GetInstance().GetSenddataCallback(unregisteredTaskId), nullptr);
+
+    napi_value undefined = NapiHelper::GetUndefinedValue(env);
+    napi_value value = NapiHelper::CreateObject(env);
+    void* serializationData = nullptr;
+    ASSERT_EQ(napi_serialize(env, value, undefined, undefined, &serializationData), napi_ok);
+    ASSERT_NE(serializationData, nullptr);
+    TaskResultInfo* resultInfo = new TaskResultInfo(env, unregisteredTaskId, serializationData);
+    NativeEngineTest::ExecuteOnReceiveDataCallback(resultInfo);
+
+    TaskResultInfo* resultInfoWithoutArgs = new TaskResultInfo(env, unregisteredTaskId, nullptr);
+    NativeEngineTest::ExecuteOnReceiveDataCallback(resultInfoWithoutArgs);
+
+    TaskResultInfo* resultInfoWithoutEnv = new TaskResultInfo(nullptr, unregisteredTaskId, nullptr);
+    NativeEngineTest::ExecuteOnReceiveDataCallback(resultInfoWithoutEnv);
+
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_EQ(exception, nullptr);
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest423, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    TaskManager& taskManager = TaskManager::GetInstance();
+    uv_loop_t* loop = NapiHelper::GetLibUV(env);
+    uv_update_time(loop);
+
+    Task* rawTask = new Task();
+    rawTask->taskId_ = taskManager.CalculateTaskId(reinterpret_cast<uint64_t>(rawTask));
+    rawTask->env_ = env;
+    rawTask->taskState_ = ExecuteState::RUNNING;
+    taskManager.StoreTask(rawTask);
+
+    napi_deferred deferred = nullptr;
+    napi_value promise = NapiHelper::CreatePromise(env, &deferred);
+    ASSERT_NE(promise, nullptr);
+    ASSERT_NE(deferred, nullptr);
+
+    uv_timer_t* handle = new uv_timer_t;
+    uv_timer_init(loop, handle);
+    TaskMessage* taskMessage = new TaskMessage();
+    taskMessage->taskId = rawTask->taskId_;
+    taskMessage->deferred = deferred;
+    handle->data = taskMessage;
+    napi_throw_error(env, "1001", "test error for enqueue delayed task");
+    NativeEngineTest::DelayTask(handle);
+
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_EQ(exception, nullptr);
+    ASSERT_EQ(rawTask->taskState_, ExecuteState::RUNNING);
+    taskManager.RemoveTask(rawTask->taskId_);
+    delete rawTask;
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest424, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    TaskManager& taskManager = TaskManager::GetInstance();
+    uv_loop_t* loop = NapiHelper::GetLibUV(env);
+    uv_update_time(loop);
+
+    Task* task = new Task();
+    task->taskId_ = taskManager.CalculateTaskId(reinterpret_cast<uint64_t>(task));
+    task->env_ = nullptr;
+    task->taskState_ = ExecuteState::CANCELED;
+    taskManager.StoreTask(task);
+
+    uv_timer_t* handle = new uv_timer_t;
+    uv_timer_init(loop, handle);
+    TaskMessage* taskMessage = new TaskMessage();
+    taskMessage->taskId = task->taskId_;
+    handle->data = taskMessage;
+    NativeEngineTest::DelayTask(handle);
+
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_EQ(exception, nullptr);
+    ASSERT_EQ(task->taskState_, ExecuteState::CANCELED);
+    ASSERT_TRUE(task->delayedTimers_.empty());
+    taskManager.RemoveTask(task->taskId_);
+    delete task;
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest425, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    TaskManager& taskManager = TaskManager::GetInstance();
+    uv_loop_t* loop = NapiHelper::GetLibUV(env);
+    uv_update_time(loop);
+
+    Task* task = new Task();
+    task->taskId_ = taskManager.CalculateTaskId(reinterpret_cast<uint64_t>(task));
+    task->env_ = nullptr;
+    task->taskState_ = ExecuteState::RUNNING;
+    taskManager.StoreTask(task);
+
+    uv_timer_t* handle = new uv_timer_t;
+    uv_timer_init(loop, handle);
+    TaskMessage* taskMessage = new TaskMessage();
+    taskMessage->taskId = task->taskId_;
+    handle->data = taskMessage;
+    NativeEngineTest::DelayTask(handle);
+
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_EQ(exception, nullptr);
+    ASSERT_EQ(task->taskState_, ExecuteState::RUNNING);
+    ASSERT_TRUE(task->delayedTimers_.empty());
+    taskManager.RemoveTask(task->taskId_);
+    delete task;
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest426, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    TaskManager& taskManager = TaskManager::GetInstance();
+    uv_loop_t* loop = NapiHelper::GetLibUV(env);
+    uv_update_time(loop);
+
+    Task* task = new Task();
+    task->taskId_ = taskManager.CalculateTaskId(reinterpret_cast<uint64_t>(task));
+    task->env_ = env;
+    task->SetValid(false);
+    taskManager.StoreTask(task);
+    uv_timer_t* handle = NewTimeoutTimerHandle(env);
+    TaskTimeoutMessage* message = new TaskTimeoutMessage();
+    message->taskId = task->taskId_;
+    message->env = env;
+    handle->data = message;
+    task->timer_ = handle;
+    NativeEngineTest::TaskTimeoutCallback(handle);
+    ASSERT_EQ(task->timer_, nullptr);
+    taskManager.RemoveTask(task->taskId_);
+    delete task;
+
+    Task* task2 = new Task();
+    task2->taskId_ = taskManager.CalculateTaskId(reinterpret_cast<uint64_t>(task2));
+    task2->env_ = env;
+    task2->SetValid(false);
+    taskManager.StoreTask(task2);
+    uv_timer_t* handle2 = NewTimeoutTimerHandle(env);
+    TaskTimeoutMessage* message2 = new TaskTimeoutMessage();
+    message2->taskId = task2->taskId_;
+    message2->env = env;
+    handle2->data = message2;
+    task2->timer_ = NewTimeoutTimerHandle(env);
+    NativeEngineTest::TaskTimeoutCallback(handle2);
+    ASSERT_NE(task2->timer_, nullptr);
+    uv_close(reinterpret_cast<uv_handle_t*>(task2->timer_), [](uv_handle_t* closedHandle) {
+        delete reinterpret_cast<uv_timer_t*>(closedHandle);
+    });
+    taskManager.RemoveTask(task2->taskId_);
+    delete task2;
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest427, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    TaskManager& taskManager = TaskManager::GetInstance();
+    uv_loop_t* loop = NapiHelper::GetLibUV(env);
+    uv_update_time(loop);
+
+    Task* task = new Task();
+    task->taskId_ = taskManager.CalculateTaskId(reinterpret_cast<uint64_t>(task));
+    task->env_ = env;
+    taskManager.StoreTask(task);
+    uv_timer_t* handle = NewTimeoutTimerHandle(env);
+    TaskTimeoutMessage* message = new TaskTimeoutMessage();
+    message->taskId = task->taskId_;
+    message->env = nullptr;
+    handle->data = message;
+    NativeEngineTest::TaskTimeoutCallback(handle);
+    ASSERT_EQ(task->taskState_, ExecuteState::NOT_FOUND);
+    taskManager.RemoveTask(task->taskId_);
+    delete task;
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest428, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    napi_value asyncGlobal = NapiHelper::CreateObject(env);
+    std::string conName = "AsyncRunnerConstructor428";
+    napi_value callback = nullptr;
+    napi_value asyncResult = nullptr;
+    napi_create_function(env, conName.c_str(), conName.size(), AsyncRunner::AsyncRunnerConstructor, nullptr, &callback);
+    napi_value runningCapacity = NapiHelper::CreateUint32(env, 2);
+    napi_value asyncArgv[] = {runningCapacity, runningCapacity};
+    napi_call_function(env, asyncGlobal, callback, 2, asyncArgv, &asyncResult);
+
+    AsyncRunner* asyncRunner = nullptr;
+    napi_unwrap(env, asyncGlobal, reinterpret_cast<void**>(&asyncRunner));
+    ASSERT_NE(asyncRunner, nullptr);
+    uint64_t runnerId = reinterpret_cast<uint64_t>(asyncRunner);
+    ASSERT_EQ(AsyncRunnerManager::GetInstance().runners_.count(runnerId), 1U);
+    AsyncRunnerManager::GetInstance().RemoveRunner(runnerId);
+    ASSERT_EQ(AsyncRunnerManager::GetInstance().runners_.count(runnerId), 0U);
+
+    std::string funcName = "Execute428";
+    napi_value cb = nullptr;
+    napi_value result = nullptr;
+    napi_create_function(env, funcName.c_str(), funcName.size(), AsyncRunner::Execute, nullptr, &cb);
+    napi_value obj = NapiHelper::CreateObject(env);
+    napi_value task = GeneratorTask(env, obj);
+    napi_value priority = NapiHelper::CreateUint32(env, 1);
+    napi_value argv[] = {task, priority};
+    Task* taskPointer = nullptr;
+    napi_unwrap(env, task, reinterpret_cast<void**>(&taskPointer));
+    ASSERT_NE(taskPointer, nullptr);
+    napi_call_function(env, asyncGlobal, cb, 2, argv, &result);
+    ASSERT_EQ(taskPointer->currentTaskInfo_, nullptr);
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_EQ(exception, nullptr);
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest429, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    napi_value obj = NapiHelper::CreateObject(env);
+    std::string func = "SeqRunnerConstructor429";
+    napi_value seqCallback = nullptr;
+    napi_value seqResult = nullptr;
+    napi_create_function(env, func.c_str(), func.size(), SequenceRunner::SeqRunnerConstructor, nullptr, &seqCallback);
+    napi_value seqArgv[1] = {nullptr};
+    napi_create_string_utf8(env, "seq429", NAPI_AUTO_LENGTH, &seqArgv[0]);
+    napi_call_function(env, obj, seqCallback, 1, seqArgv, &seqResult);
+
+    napi_value napiSeqRunnerId = NapiHelper::GetNameProperty(env, obj, "seqRunnerId");
+    uint64_t seqRunnerId = NapiHelper::GetUint64Value(env, napiSeqRunnerId);
+    ASSERT_NE(seqRunnerId, 0);
+    TestSeqRunnerIdHolder holder;
+    holder.seqRunnerId = seqRunnerId;
+
+    napi_value taskObj = CreateTaskObject(env);
+    napi_property_descriptor descriptors[] = {
+        {"function", nullptr, nullptr, TestRemoveSeqRunnerOnSerialize, nullptr, nullptr, napi_default, &holder},
+    };
+    napi_define_properties(env, taskObj, 1, descriptors);
+
+    std::string funcName = "SeqExecute429";
+    napi_value cb = nullptr;
+    napi_value result = nullptr;
+    napi_create_function(env, funcName.c_str(), funcName.size(), SequenceRunner::Execute, nullptr, &cb);
+    napi_value argv[] = {taskObj};
+    Task* taskPointer = nullptr;
+    napi_unwrap(env, taskObj, reinterpret_cast<void**>(&taskPointer));
+    ASSERT_NE(taskPointer, nullptr);
+    napi_call_function(env, obj, cb, 1, argv, &result);
+    ASSERT_EQ(taskPointer->currentTaskInfo_, nullptr);
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_EQ(exception, nullptr);
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest430, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    TaskManager& taskManager = TaskManager::GetInstance();
+    const uint32_t unregisteredTaskId = 987654322; // 987654322: taskId
+
+    TaskResultInfo* resultInfo = new TaskResultInfo(env, unregisteredTaskId, nullptr);
+    taskManager.ExecuteSendData(env, resultInfo, unregisteredTaskId, nullptr);
+    napi_value earlyException = nullptr;
+    napi_get_and_clear_last_exception(env, &earlyException);
+    ASSERT_EQ(earlyException, nullptr);
+
+    napi_value undefined = NapiHelper::GetUndefinedValue(env);
+    napi_value value = NapiHelper::CreateObject(env);
+    void* serializationData = nullptr;
+    napi_serialize(env, value, undefined, undefined, &serializationData);
+    TaskResultInfo* resultInfo1 = new TaskResultInfo(env, unregisteredTaskId, serializationData);
+    taskManager.ExecuteSendData(env, resultInfo1, unregisteredTaskId, nullptr);
+    earlyException = nullptr;
+    napi_get_and_clear_last_exception(env, &earlyException);
+    ASSERT_EQ(earlyException, nullptr);
+
+    Task* task = new Task();
+    task->taskId_ = taskManager.CalculateTaskId(reinterpret_cast<uint64_t>(task));
+    task->env_ = env;
+    Worker* worker = reinterpret_cast<Worker*>(NativeEngineTest::WorkerConstructor(env));
+    ASSERT_NE(worker, nullptr);
+    task->worker_ = worker;
+    taskManager.StoreTask(task);
+    ASSERT_EQ(taskManager.GetSenddataCallback(task->taskId_), nullptr);
+
+    void* serializationData2 = nullptr;
+    napi_serialize(env, value, undefined, undefined, &serializationData2);
+    TaskResultInfo* resultInfo2 = new TaskResultInfo(env, task->taskId_, serializationData2);
+    taskManager.ExecuteSendData(env, resultInfo2, task->taskId_, nullptr);
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_NE(exception, nullptr);
+    taskManager.RemoveTask(task->taskId_);
+    delete task;
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest431, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    ASSERT_TRUE(NativeEngineTest::ExecuteInThreadRuntimeCreateFail(env));
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_EQ(exception, nullptr);
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest432, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    Task* task = new Task();
+    task->env_ = env;
+    task->currentTaskInfo_ = new TaskInfo(env);
+    task->ReleaseTaskInfo();
+    ASSERT_EQ(task->currentTaskInfo_, nullptr);
+    delete task;
+
+    Task* emptyTask = new Task();
+    emptyTask->ReleaseTaskInfo();
+    ASSERT_EQ(emptyTask->currentTaskInfo_, nullptr);
+    delete emptyTask;
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest433, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    NativeEngineTest::InitTaskManager(env);
+    ASSERT_TRUE(NativeEngineTest::StopTaskManagerLoop());
 }

@@ -119,6 +119,15 @@ void TaskPool::ExecuteOnReceiveDataCallback(TaskResultInfo* resultInfo)
     CallbackInfo* callbackInfo = TaskManager::GetInstance().GetSenddataCallback(resultInfo->taskId);
     if (callbackInfo == nullptr) {
         HILOG_ERROR("taskpool:: ExecuteOnReceiveDataCallback callbackInfo is nullptr");
+        if (resultInfo->serializationArgs != nullptr && resultInfo->workerEnv != nullptr) {
+            napi_delete_serialization_data(resultInfo->workerEnv, resultInfo->serializationArgs);
+            resultInfo->serializationArgs = nullptr;
+        }
+        TaskManager::GetInstance().DecreaseSendDataRefCount(resultInfo->workerEnv, resultInfo->taskId);
+        if (resultInfo->workerEnv != nullptr) {
+            reinterpret_cast<NativeEngine*>(resultInfo->workerEnv)->DecreaseListeningCounter();
+        }
+        delete resultInfo;
         return;
     }
     ObjectScope<TaskResultInfo> resultInfoScope(resultInfo, false);
@@ -286,6 +295,40 @@ napi_value TaskPool::Execute(napi_env env, napi_callback_info cbinfo)
     return promise;
 }
 
+static void ReleaseDelayTaskHandle(Task* task, uv_timer_t* handle, TaskMessage* &taskMessage)
+{
+    {
+        std::lock_guard<std::recursive_mutex> lock(task->taskMutex_);
+        task->delayedTimers_.erase(handle);
+    }
+    uv_timer_stop(handle);
+    ConcurrentHelper::UvHandleClose(handle);
+    delete taskMessage;
+    taskMessage = nullptr;
+}
+
+static void DelayTaskInner(Task* task, TaskMessage* taskMessage)
+{
+    TaskManager::GetInstance().IncreaseSendDataRefCount(taskMessage->taskId);
+    task->IncreaseRefCount();
+    napi_value napiTask = NapiHelper::GetReferenceValue(task->env_, task->taskRef_);
+    TaskInfo* taskInfo = task->GetTaskInfo(task->env_, napiTask, taskMessage->priority);
+    if (taskInfo != nullptr) {
+        taskInfo->deferred = taskMessage->deferred;
+        if (task->taskState_ == ExecuteState::DELAYED || task->taskState_ == ExecuteState::FINISHED) {
+            task->taskState_ = ExecuteState::WAITING;
+            task->StoreEnqueueTime();
+            TaskManager::GetInstance().EnqueueTaskId(taskMessage->taskId, Priority(taskMessage->priority));
+        }
+    } else {
+        napi_value execption = nullptr;
+        napi_get_and_clear_last_exception(task->env_, &execption);
+        if (execption != nullptr) {
+            napi_reject_deferred(task->env_, taskMessage->deferred, execption);
+        }
+    }
+}
+
 void TaskPool::DelayTask(uv_timer_t* handle)
 {
     TaskMessage* taskMessage = static_cast<TaskMessage*>(handle->data);
@@ -298,6 +341,7 @@ void TaskPool::DelayTask(uv_timer_t* handle)
         HandleScope scope(task->env_, status);
         if (status != napi_ok) {
             HILOG_ERROR("taskpool:: napi_open_handle_scope failed");
+            ReleaseDelayTaskHandle(task, handle, taskMessage);
             return;
         }
         napi_value error = TaskManager::GetInstance().CancelError(task->env_, 0, "taskpool:: task has been canceled");
@@ -307,26 +351,10 @@ void TaskPool::DelayTask(uv_timer_t* handle)
         HandleScope scope(task->env_, status);
         if (status != napi_ok) {
             HILOG_ERROR("taskpool:: napi_open_handle_scope failed");
+            ReleaseDelayTaskHandle(task, handle, taskMessage);
             return;
         }
-        TaskManager::GetInstance().IncreaseSendDataRefCount(taskMessage->taskId);
-        task->IncreaseRefCount();
-        napi_value napiTask = NapiHelper::GetReferenceValue(task->env_, task->taskRef_);
-        TaskInfo* taskInfo = task->GetTaskInfo(task->env_, napiTask, taskMessage->priority);
-        if (taskInfo != nullptr) {
-            taskInfo->deferred = taskMessage->deferred;
-            if (task->taskState_ == ExecuteState::DELAYED || task->taskState_ == ExecuteState::FINISHED) {
-                task->taskState_ = ExecuteState::WAITING;
-                task->StoreEnqueueTime();
-                TaskManager::GetInstance().EnqueueTaskId(taskMessage->taskId, Priority(taskMessage->priority));
-            }
-        } else {
-            napi_value execption = nullptr;
-            napi_get_and_clear_last_exception(task->env_, &execption);
-            if (execption != nullptr) {
-                napi_reject_deferred(task->env_, taskMessage->deferred, execption);
-            }
-        }
+        DelayTaskInner(task, taskMessage);
     }
     if (task != nullptr) {
         std::lock_guard<std::recursive_mutex> lock(task->taskMutex_);
@@ -547,6 +575,7 @@ void TaskPool::TriggerTask(Task* task, bool isCancel)
     if (task->IsGroupTask()) {
         return;
     }
+    task->ClearTimeoutTimer();
     TaskManager::GetInstance().DecreaseSendDataRefCount(task->env_, task->taskId_);
     task->UpdateTaskStateToFinished();
     // seqRunnerTask will trigger the next
@@ -590,8 +619,13 @@ void TaskPool::UpdateGroupInfoByResult(napi_env env, Task* task, napi_value res,
         task->currentTaskInfo_ = nullptr;
     }
     TaskGroup* taskGroup = TaskGroupManager::GetInstance().GetTaskGroup(task->groupId_);
-    if (taskGroup == nullptr || taskGroup->currentGroupInfo_ == nullptr) {
+    if (taskGroup == nullptr) {
         HILOG_DEBUG("taskpool:: taskGroup may have been released or canceled");
+        return;
+    }
+    if (taskGroup->currentGroupInfo_ == nullptr) {
+        HILOG_DEBUG("taskpool:: taskGroup may have been released or canceled");
+        taskGroup->ClearTimeoutTimer();
         return;
     }
     // store the result
@@ -1061,24 +1095,72 @@ void TaskPool::TriggerTaskTimeoutTimer(napi_env env, Task* task)
     }
 }
 
+static napi_deferred ReleaseWaitingTimeoutTask(Task* task)
+{
+    napi_deferred deferred = nullptr;
+    std::lock_guard<std::recursive_mutex> lock(task->taskMutex_);
+    if (task->currentTaskInfo_ != nullptr) {
+        deferred = task->currentTaskInfo_->deferred;
+        if (TaskManager::GetInstance().EraseWaitingTaskId(task->GetTaskId(), task->currentTaskInfo_->priority)) {
+            reinterpret_cast<NativeEngine*>(task->GetEnv())->DecreaseSubEnvCounter();
+            task->DecreaseTaskLifecycleCount();
+            TaskManager::GetInstance().DecreaseSendDataRefCount(task->GetEnv(), task->GetTaskId());
+            napi_reference_unref(task->GetEnv(), task->taskRef_, nullptr);
+            delete task->currentTaskInfo_;
+            task->currentTaskInfo_ = nullptr;
+        }
+    }
+    return deferred;
+}
+
+static void ReleaseTimeoutTimer(uv_timer_t* handle, TaskTimeoutMessage* &message)
+{
+    uv_timer_stop(handle);
+    ConcurrentHelper::UvHandleClose(handle);
+    delete message;
+    message = nullptr;
+}
+
+static void ReleaseTimeoutTaskTimer(Task* task, uv_timer_t* handle, TaskTimeoutMessage* &message)
+{
+    delete message;
+    message = nullptr;
+    std::lock_guard<std::recursive_mutex> lock(task->taskMutex_);
+    if (task->timer_ == handle) {
+        ConcurrentHelper::UvHandleClose(task->timer_);
+    } else {
+        uv_timer_stop(handle);
+        ConcurrentHelper::UvHandleClose(handle);
+    }
+}
+
 void TaskPool::TaskTimeoutCallback(uv_timer_t* handle)
 {
     TaskTimeoutMessage* message = reinterpret_cast<TaskTimeoutMessage*>(handle->data);
     auto task = TaskManager::GetInstance().GetTask(message->taskId);
-    if (task == nullptr || !task->IsValid() || message->env != task->GetEnv()) {
-        HILOG_ERROR("taskpool:: the task is nullptr or invalid");
-        delete message;
-        message = nullptr;
+    handle->data = nullptr;
+    if (task == nullptr) {
+        HILOG_ERROR("taskpool:: the task is nullptr");
+        ReleaseTimeoutTimer(handle, message);
         return;
     }
-    delete message;
-    message = nullptr;
+    if (!task->IsValid() || message->env != task->GetEnv()) {
+        HILOG_ERROR("taskpool:: the task is invalid");
+        {
+            std::lock_guard<std::recursive_mutex> lock(task->taskMutex_);
+            if (task->timer_ == handle) {
+                task->timer_ = nullptr;
+            }
+        }
+        ReleaseTimeoutTimer(handle, message);
+        return;
+    }
+    ReleaseTimeoutTaskTimer(task, handle, message);
     ExecuteState state = task->taskState_;
     if (!task->UpdateTaskStateToTimeout()) {
         HILOG_ERROR("taskpool:: the task update state to timeout fail");
         return;
     }
-
     napi_status status = napi_ok;
     HandleScope scope(task->GetEnv(), status);
     if (status != napi_ok) {
@@ -1090,21 +1172,7 @@ void TaskPool::TaskTimeoutCallback(uv_timer_t* handle)
         napi_reject_deferred(task->GetEnv(), task->currentTaskInfo_->deferred, error);
         return;
     }
-    napi_deferred deferred = nullptr;
-    {
-        std::lock_guard<std::recursive_mutex> lock(task->taskMutex_);
-        if (task->currentTaskInfo_ != nullptr) {
-            deferred = task->currentTaskInfo_->deferred;
-            if (TaskManager::GetInstance().EraseWaitingTaskId(task->GetTaskId(), task->currentTaskInfo_->priority)) {
-                reinterpret_cast<NativeEngine*>(task->GetEnv())->DecreaseSubEnvCounter();
-                task->DecreaseTaskLifecycleCount();
-                TaskManager::GetInstance().DecreaseSendDataRefCount(task->GetEnv(), task->GetTaskId());
-                napi_reference_unref(task->GetEnv(), task->taskRef_, nullptr);
-                delete task->currentTaskInfo_;
-                task->currentTaskInfo_ = nullptr;
-            }
-        }
-    }
+    napi_deferred deferred = ReleaseWaitingTimeoutTask(task);
     if (deferred != nullptr) {
         napi_reject_deferred(task->GetEnv(), deferred, error);
     }
@@ -1175,12 +1243,24 @@ void TaskPool::TriggerTaskGroupTimeoutTimer(napi_env env, TaskGroup* taskGroup)
 void TaskPool::TaskGroupTimeoutCallback(uv_timer_t* handle)
 {
     TaskTimeoutMessage* message = reinterpret_cast<TaskTimeoutMessage*>(handle->data);
+    handle->data = nullptr;
     TaskGroup* taskGroup = TaskGroupManager::GetInstance().GetTaskGroup(message->groupId);
     if (taskGroup == nullptr) {
         delete message;
         message = nullptr;
         HILOG_ERROR("taskpool:: the taskGroup is nullptr");
+        uv_timer_stop(handle);
+        ConcurrentHelper::UvHandleClose(handle);
         return;
+    }
+    {
+        std::lock_guard<std::recursive_mutex> lock(taskGroup->taskGroupMutex_);
+        if (taskGroup->timer_ == handle) {
+            ConcurrentHelper::UvHandleClose(taskGroup->timer_);
+        } else {
+            uv_timer_stop(handle);
+            ConcurrentHelper::UvHandleClose(handle);
+        }
     }
     napi_status status = napi_ok;
     HandleScope scope(message->env, status);

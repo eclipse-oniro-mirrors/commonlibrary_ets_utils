@@ -17,6 +17,7 @@
 
 #include "helper/concurrent_helper.h"
 #include "task_group_manager.h"
+#include "taskpool.h"
 
 namespace Commonlibrary::Concurrent::TaskPoolModule {
 using namespace Commonlibrary::Concurrent::Common::Helper;
@@ -162,6 +163,7 @@ void TaskGroup::HostEnvCleanupHook(void* data)
     TaskGroup* group = static_cast<TaskGroup*>(data);
     std::lock_guard<std::recursive_mutex> lock(group->taskGroupMutex_);
     ConcurrentHelper::UvHandleClose(group->onRejectResultSignal_);
+    group->ClearTimeoutTimer();
     group->isValid_ = false;
 }
 
@@ -360,6 +362,10 @@ void TaskGroup::ClearTimeoutTimer()
     std::lock_guard<std::recursive_mutex> lock(taskGroupMutex_);
     if (!IsTimeoutTaskGroup() || timer_ == nullptr || IsTimeoutState()) {
         return;
+    }
+    if (timer_->data != nullptr) {
+        delete reinterpret_cast<TaskTimeoutMessage*>(timer_->data);
+        timer_->data = nullptr;
     }
     uv_timer_stop(timer_);
     ConcurrentHelper::UvHandleClose(timer_);

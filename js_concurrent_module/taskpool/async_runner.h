@@ -51,6 +51,8 @@ private:
     static AsyncRunner* CheckAndCreateAsyncRunner(napi_env env, napi_value &thisVar, napi_value name,
                                                   napi_value runningCapacity, napi_value waitingCapacity);
     static bool CheckExecuteArgs(napi_env env, napi_value napiTask, napi_value napiPriority);
+    static bool CheckExecuteParams(napi_env env, napi_callback_info cbinfo, napi_value& napiTask,
+                                   AsyncRunner*& asyncRunner, Task*& task);
     static bool AddTasksToAsyncRunner(AsyncRunner* asyncRunner, Task* task);
 
     friend class NativeEngineTest;

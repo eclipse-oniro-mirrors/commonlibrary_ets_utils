@@ -159,6 +159,7 @@ napi_value SequenceRunner::Execute(napi_env env, napi_callback_info cbinfo)
         return nullptr;
     }
     if (!SequenceRunnerManager::GetInstance().FindRunnerAndRef(seqRunnerId)) {
+        task->ReleaseTaskInfo();
         return nullptr;
     }
     std::string message = "";

@@ -647,6 +647,8 @@ private:
     void InsertAtFrontSet(MessageDataType data, WorkerEventPriority priority);
     void RemoveAtFrontSet(MessageDataType data);
     bool IsPostTaskAtFront(WorkerEventPriority priority);
+    void DealHostHandle();
+    static void DeleteUnqueuedSerializationData(napi_env env, MessageDataType data);
 
 #if !defined(WINDOWS_PLATFORM) && !defined(MAC_PLATFORM)
     static void HandleDebuggerTask(const uv_async_t* req);

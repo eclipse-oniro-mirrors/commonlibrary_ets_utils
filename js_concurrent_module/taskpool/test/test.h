@@ -124,6 +124,8 @@ public:
     static uint32_t NotifyDependencyTaskInfoWithRemainingDependency(napi_env env);
     static uint32_t NotifyDependencyTaskInfoWithNoDependency(napi_env env);
     static void CleanupTaskManager();
+    static bool ExecuteInThreadRuntimeCreateFail(napi_env env);
+    static bool StopTaskManagerLoop();
 
     class ExceptionScope {
     public:
