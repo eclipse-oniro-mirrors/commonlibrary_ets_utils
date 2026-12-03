@@ -235,6 +235,8 @@ public:
     bool UpdateTaskStateToDelayed();
     bool UpdateTaskStateToEnding();
     void TriggerEnqueueCallback();
+    void SetListenerCallBackInfo(ListenerCallBackInfo*& callBackInfo, napi_env env, napi_value callback,
+                                 const std::string& type);
     void StoreEnqueueTime();
     bool IsTimeoutTask() const;
     bool IsNotFoundState();
