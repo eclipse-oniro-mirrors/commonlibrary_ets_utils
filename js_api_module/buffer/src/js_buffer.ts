@@ -259,10 +259,20 @@ interface BufferState {
   native: NativeBuffer;
   length: number;
   owner?: Buffer;
+  registerReceiver?: () => Object;
 }
 
 const bufferStates = new WeakMap<Buffer, BufferState>();
 const resolvingBuffers = new WeakSet<Buffer>();
+const createObject = Object.create;
+
+function wrapBuffer(target: Buffer, native: NativeBuffer, owner?: Buffer): Buffer {
+  const state: BufferState = { native, length: native.getLength(), owner };
+  const proxy = new Proxy(target, bufferHandler);
+  bufferStates.set(target, state);
+  bufferStates.set(proxy, state);
+  return proxy;
+}
 
 function getBufferState(buffer: Buffer): BufferState {
   let state = bufferStates.get(buffer);
@@ -490,22 +500,19 @@ enum Style {
 };
 
 class HandlerBuffer {
-  private registerReceiver?: () => Object;
-
   private getValueOf(obj: Buffer): () => Object {
-    if (this.registerReceiver !== undefined) {
-      return this.registerReceiver;
-    }
     const state = getBufferState(obj);
-    this.registerReceiver = function valueOf(this: Buffer): Object {
-      const receiver = Object.prototype.valueOf.call(this);
-      // Only register during lookup; borrowed calls must not rebind other Buffers.
-      if (receiver instanceof Buffer && resolvingBuffers.has(receiver) && !bufferStates.has(receiver)) {
-        bufferStates.set(receiver, state);
-      }
-      return receiver;
-    };
-    return this.registerReceiver;
+    if (state.registerReceiver === undefined) {
+      state.registerReceiver = function valueOf(this: Buffer): Object {
+        const receiver = Object.prototype.valueOf.call(this);
+        // Only register during lookup; borrowed calls must not rebind other Buffers.
+        if (receiver instanceof Buffer && resolvingBuffers.has(receiver) && !bufferStates.has(receiver)) {
+          bufferStates.set(receiver, state);
+        }
+        return receiver;
+      };
+    }
+    return state.registerReceiver;
   }
 
   get(obj: Buffer, prop: string): number | undefined {
@@ -543,6 +550,8 @@ class HandlerBuffer {
     return keys;
   }
 }
+const bufferHandler = new HandlerBuffer();
+
 class Buffer {
   private _arrayBuffer: ArrayBuffer | SharedArrayBuffer | undefined;
 
@@ -598,11 +607,7 @@ class Buffer {
     } else {
       native = new internalBuffer.Buffer(ParaType.NUMBER, 0);
     }
-    const state: BufferState = { native, length: native.getLength(), owner };
-    const proxy = new Proxy(this, new HandlerBuffer());
-    bufferStates.set(this, state);
-    bufferStates.set(proxy, state);
-    return proxy;
+    return wrapBuffer(this, native, owner);
   }
 
   fillInner(value: string | Buffer | Uint8Array | number, offset: number = 0, end: number = this.length,
@@ -685,7 +690,9 @@ class Buffer {
   }
 
   write(str: string, offset: number = 0, length: number = this.length - offset, encoding: string = 'utf8'): number {
-    typeErrorCheck(str, ['string'], 'str', 0);
+    if (typeof str !== 'string') {
+      typeErrorCheck(str, ['string'], 'str', 0);
+    }
     if (offset === null) {
       offset = 0;
     }
@@ -1997,7 +2004,10 @@ function rangeErrorCheck(param: number | bigint, paramName: string, rangeLeft: b
   rangeRight: bigint | number, rangeLeftExpr: string = '', rangeRightExpr: string = ''): void {
   let left : bigint | number;
   let right : bigint | number;
-  if (Number.isInteger(rangeLeft) && Number.isInteger(rangeRight)) {
+  if (typeof param === 'number' && typeof rangeLeft === 'number' && typeof rangeRight === 'number') {
+    left = rangeLeft;
+    right = rangeRight;
+  } else if (Number.isInteger(rangeLeft) && Number.isInteger(rangeRight)) {
     left= BigInt(rangeLeft);
     right = BigInt(rangeRight);
   } else {
@@ -2077,12 +2087,10 @@ function allocUninitializedFromPool(size: number): Buffer {
     if (size > (poolSize - poolOffset)) {
       createPool();
     }
-    const b = new Buffer(0);
-    const state = getBufferState(b);
-    state.native = new internalBuffer.Buffer(ParaType.BUFFER, getBufferState(pool).native, poolOffset, size);
-    state.length = state.native.getLength();
     // Keep the native allocation alive when the pool rotates.
-    state.owner = pool;
+    const owner = pool;
+    const native = new internalBuffer.Buffer(ParaType.BUFFER, getBufferState(owner).native, poolOffset, size);
+    const b = wrapBuffer(createObject(Buffer.prototype), native, owner);
     poolOffset += size;
     alignPool();
     return b;
@@ -2214,8 +2222,9 @@ function fromString(value: string, encoding: string, index: number): Buffer {
   }
   let size = byteLength(value, enc);
   let buffer = allocUninitializedFromPool(size);
-  getBufferState(buffer).native.fromString(value, enc, size);
-  getBufferState(buffer).length = getBufferState(buffer).native.getLength();
+  const state = getBufferState(buffer);
+  state.native.fromString(value, enc, size);
+  state.length = state.native.getLength();
   return buffer;
 }
 
