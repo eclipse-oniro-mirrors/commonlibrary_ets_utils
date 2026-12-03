@@ -40,12 +40,14 @@ napi_value AsyncLock::LockAsync(napi_env env, napi_ref cb, LockMode mode, const 
     if (!NativeEngine::IsAlive(reinterpret_cast<NativeEngine *>(env))) {
         ErrorHelper::ThrowError(env, ErrorHelper::TYPE_ERROR,
             "Parameter error. Param[0] type mismatch. Expected: valid type, Actual: mismatched type. env is not alive");
+        ReleaseRequestRefs(env, cb, options);
         return nullptr;
     }
     if (!CanAcquireLock(mode) && options.isAvailable) {
         napi_value err;
         NAPI_CALL(env, napi_create_string_utf8(env, "The lock is acquired", NAPI_AUTO_LENGTH, &err));
         napi_reject_deferred(env, deferred, err);
+        ReleaseRequestRefs(env, cb, options);
     } else {
         LockRequest *lockRequest =
             new LockRequest(this, AsyncLockManager::GetCurrentTid(env), env, cb, mode, options, deferred);
@@ -264,4 +266,13 @@ std::vector<RequestCreationInfo> AsyncLock::GetPendingRequestInfos()
     return result;
 }
 
+void AsyncLock::ReleaseRequestRefs(napi_env env, napi_ref cb, const LockOptions &options)
+{
+    // The request was not queued, so it will never reach LockRequest::Release().
+    // Release the references owned by the caller here to avoid napi_ref leaks.
+    NAPI_CALL_RETURN_VOID(env, napi_delete_reference(env, cb));
+    if (options.signal != nullptr) {
+        NAPI_CALL_RETURN_VOID(env, napi_delete_reference(env, options.signal));
+    }
+}
 } // namespace Commonlibrary::Concurrent::LocksModule

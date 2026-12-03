@@ -193,7 +193,12 @@ napi_value ConditionManager::Constructor(napi_env env, napi_callback_info cbinfo
         DECLARE_NAPI_FUNCTION_WITH_DATA("notifyOne", NotifyOne, thisVar),
     };
 
-    NAPI_CALL(env, napi_define_properties(env, thisVar, sizeof(properties) / sizeof(properties[0]), properties));
+    napi_status status = napi_define_properties(env, thisVar, sizeof(properties) / sizeof(properties[0]), properties);
+    if (status != napi_ok) { // LOCV_EXCL_BR_LINE
+        cond->TryRemoveCondition();
+        GET_AND_THROW_LAST_ERROR(env);
+        return nullptr;
+    }
     napi_wrap_sendable(env, thisVar, reinterpret_cast<void *>(cond), ConditionManager::Destructor, nullptr);
     return thisVar;
 }

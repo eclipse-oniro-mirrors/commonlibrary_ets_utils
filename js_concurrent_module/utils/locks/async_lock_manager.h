@@ -18,6 +18,7 @@
 
 #include <string>
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 
 #include "common.h"
@@ -69,6 +70,8 @@ private:
 
     static void CollectLockDependencies(std::vector<AsyncLockDependency> &dependencies);
     static void CheckDeadlocksAndLogWarning();
+    static bool DefinePropertiesAndWrap(napi_env env, napi_value thisVar, napi_value name,
+                                        std::unique_ptr<AsyncLockIdentity> &data);
 
     static std::mutex lockMutex;
     static std::unordered_map<std::string, AsyncLock *> lockMap;
