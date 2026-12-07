@@ -2031,14 +2031,13 @@ void Worker::HostOnGlobalCallInner()
     uint32_t argc = 0;
     napi_get_array_length(hostEnv_, argsArray, &argc);
     napi_value* args = nullptr;
-    ObjectScope<napi_value> scope(args, true);
     if (argc > BEGIN_INDEX_OF_ARGUMENTS) {
         args = new napi_value[argc - BEGIN_INDEX_OF_ARGUMENTS];
         for (uint32_t index = 0; index < argc - BEGIN_INDEX_OF_ARGUMENTS; index++) {
             napi_get_element(hostEnv_, argsArray, index + BEGIN_INDEX_OF_ARGUMENTS, &args[index]);
         }
     }
-
+    ObjectScope<napi_value> scope(args, true);
     napi_value res = nullptr;
     napi_call_function(hostEnv_, obj, method, argc - BEGIN_INDEX_OF_ARGUMENTS, args, &res);
     bool hasPendingException = NapiHelper::IsExceptionPending(hostEnv_);

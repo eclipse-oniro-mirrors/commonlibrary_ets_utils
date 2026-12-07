@@ -623,27 +623,34 @@ void TaskPool::UpdateGroupInfoByResult(napi_env env, Task* task, napi_value res,
         HILOG_DEBUG("taskpool:: taskGroup may have been released or canceled");
         return;
     }
-    if (taskGroup->currentGroupInfo_ == nullptr) {
-        HILOG_DEBUG("taskpool:: taskGroup may have been released or canceled");
-        taskGroup->ClearTimeoutTimer();
-        return;
+    GroupInfo* groupInfo = nullptr;
+    uint32_t index = 0;
+    bool timeoutState = false;
+    napi_value resArr = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> lock(taskGroup->taskGroupMutex_);
+        if (taskGroup->currentGroupInfo_ == nullptr) {
+            HILOG_DEBUG("taskpool:: taskGroup may have been released or canceled");
+            taskGroup->ClearTimeoutTimer();
+            return;
+        }
+        // store the result
+        index = taskGroup->GetTaskIndex(task->taskId_);
+        groupInfo = taskGroup->currentGroupInfo_;
+        resArr = NapiHelper::GetReferenceValue(env, groupInfo->resArr);
+        napi_set_element(env, resArr, index, res);
+        groupInfo->finishedTaskNum++;
+        // store the index when the first exception occurs
+        if (!success && !groupInfo->HasException()) {
+            groupInfo->SetFailedIndex(index);
+        }
+        // we will not handle the result until all tasks are finished
+        if (groupInfo->finishedTaskNum < taskGroup->taskNum_) {
+            return;
+        }
+        timeoutState = taskGroup->IsTimeoutState();
     }
-    // store the result
-    uint32_t index = taskGroup->GetTaskIndex(task->taskId_);
-    auto groupInfo = taskGroup->currentGroupInfo_;
-    napi_ref arrRef = groupInfo->resArr;
-    napi_value resArr = NapiHelper::GetReferenceValue(env, arrRef);
-    napi_set_element(env, resArr, index, res);
-    groupInfo->finishedTaskNum++;
-    // store the index when the first exception occurs
-    if (!success && !groupInfo->HasException()) {
-        groupInfo->SetFailedIndex(index);
-    }
-    // we will not handle the result until all tasks are finished
-    if (groupInfo->finishedTaskNum < taskGroup->taskNum_) {
-        return;
-    }
-    if (taskGroup->IsTimeoutState()) {
+    if (timeoutState) {
         HILOG_INFO("taskpool::taskGroup perform end, taskGroupId %{public}s, Timeout",
             std::to_string(task->groupId_).c_str());
         napi_value error = ErrorHelper::NewError(task->GetEnv(), ErrorHelper::ERR_TASKGROUP_EXECUTE_TIMEOUT);
@@ -1233,7 +1240,8 @@ void TaskPool::TriggerTaskGroupTimeoutTimer(napi_env env, TaskGroup* taskGroup)
     taskGroup->timer_ = new uv_timer_t;
     uv_timer_init(loop, taskGroup->timer_);
     taskGroup->timer_->data = message;
-    uv_timer_start(taskGroup->timer_, reinterpret_cast<uv_timer_cb>(TaskGroupTimeoutCallback), taskGroup->timeout_, 0);
+    uv_timer_start(taskGroup->timer_, reinterpret_cast<uv_timer_cb>(TaskGroupTimeoutCallback),
+                   taskGroup->timeout_.load(), 0);
     NativeEngine* engine = reinterpret_cast<NativeEngine*>(env);
     if (engine->IsMainThread()) {
         uv_async_send(&loop->wq_async);

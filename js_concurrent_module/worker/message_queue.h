@@ -38,7 +38,7 @@ public:
     }
 
 private:
-    std::mutex queueLock_;
+    mutable std::mutex queueLock_;
     std::deque<MessageDataType> queue_;
 };
 

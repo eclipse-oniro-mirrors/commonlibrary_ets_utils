@@ -40,6 +40,7 @@ bool MessageQueue::Dequeue(MessageDataType *data)
 
 bool MessageQueue::IsEmpty() const
 {
+    std::lock_guard<std::mutex> lock(queueLock_);
     return queue_.empty();
 }
 
