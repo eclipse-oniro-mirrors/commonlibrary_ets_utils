@@ -143,24 +143,27 @@ const int32_t ARGC_THREE = 3; // 3 : number of args
                 return nullptr;
             }
         }
-        if (data) {
-            std::string strEnd(reinterpret_cast<char*>(data), len);
-            if (argc == 1) {
-                object = new (std::nothrow) XmlPullParser(env, strEnd, "utf-8");
-                if (object == nullptr) {
-                    HILOG_ERROR("XmlPullParserConstructor:: memory allocation failed, object is nullptr");
-                    return nullptr;
-                }
-            } else if (argc == 2) { // 2:When the input parameter is set to 2
-                NAPI_CALL(env, napi_typeof(env, args[1], &valuetype));
-                NAPI_ASSERT(env, valuetype == napi_string, "Wrong argument type: string expected.");
-                std::string strEncoding = "";
-                XmlSerializer::DealNapiStrValue(env, args[1], strEncoding);
-                object = new (std::nothrow) XmlPullParser(env, strEnd, strEncoding);
-                if (object == nullptr) {
-                    HILOG_ERROR("XmlPullParserConstructor:: memory allocation failed, object is nullptr");
-                    return nullptr;
-                }
+        // A zero-length ArrayBuffer or DataView has no backing store so data stays nullptr;
+        // treat that as an empty document instead of leaving the native object null.
+        std::string strEnd;
+        if (data != nullptr && len != 0) {
+            strEnd.assign(reinterpret_cast<char*>(data), len);
+        }
+        if (argc == 1) {
+            object = new (std::nothrow) XmlPullParser(env, strEnd, "utf-8");
+            if (object == nullptr) {
+                HILOG_ERROR("XmlPullParserConstructor:: memory allocation failed, object is nullptr");
+                return nullptr;
+            }
+        } else if (argc == 2) { // 2:When the input parameter is set to 2
+            NAPI_CALL(env, napi_typeof(env, args[1], &valuetype));
+            NAPI_ASSERT(env, valuetype == napi_string, "Wrong argument type: string expected.");
+            std::string strEncoding = "";
+            XmlSerializer::DealNapiStrValue(env, args[1], strEncoding);
+            object = new (std::nothrow) XmlPullParser(env, strEnd, strEncoding);
+            if (object == nullptr) {
+                HILOG_ERROR("XmlPullParserConstructor:: memory allocation failed, object is nullptr");
+                return nullptr;
             }
         }
         napi_status status = napi_wrap_s(env, thisVar, object,
