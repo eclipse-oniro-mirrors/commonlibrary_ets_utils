@@ -17,6 +17,7 @@
 #include <codecvt>
 #include <iostream>
 #include <locale>
+#include <memory>
 
 #include "commonlibrary/ets_utils/js_api_module/buffer/js_blob.h"
 #include "commonlibrary/ets_utils/js_api_module/buffer/js_buffer.h"
@@ -699,12 +700,8 @@ static napi_value GetBufferData(napi_env env, napi_callback_info info)
     Buffer *buf = nullptr;
     NAPI_CALL(env, napi_unwrap_s(env, thisVar, &bufferTypeTag, reinterpret_cast<void **>(&buf)));
     uint32_t length = buf->GetLength();
-    uint8_t* data = new (std::nothrow) uint8_t[length];
-    if (data == nullptr) {
-        HILOG_ERROR("Buffer:: memory allocation failed, data is nullptr");
-        return result;
-    }
-    buf->ReadBytes(data, 0, length);
+    auto data = std::make_unique<uint8_t[]>(length);
+    buf->ReadBytes(data.get(), 0, length);
     NAPI_CALL(env, napi_create_array(env, &result));
     size_t key = 0;
     napi_value value = nullptr;
@@ -713,8 +710,6 @@ static napi_value GetBufferData(napi_env env, napi_callback_info info)
         napi_set_element(env, result, key, value);
         key++;
     }
-    delete[] data;
-    data = nullptr;
     return result;
 }
 

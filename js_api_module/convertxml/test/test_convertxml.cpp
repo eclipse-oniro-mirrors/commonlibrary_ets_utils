@@ -818,6 +818,13 @@ HWTEST_F(NativeEngineTest, TrimTest001, testing::ext::TestSize.Level1)
     ASSERT_STREQ(res.c_str(), "#e");
 }
 
+HWTEST_F(NativeEngineTest, TrimTest002, testing::ext::TestSize.Level1)
+{
+    napi_env env = (napi_env)engine_;
+    std::string res = CxmlTest::Trim(env, "  ");
+    ASSERT_STREQ(res.c_str(), "");
+}
+
 HWTEST_F(NativeEngineTest, GetNodeTypeTest001, testing::ext::TestSize.Level1)
 {
     napi_env env = (napi_env)engine_;
