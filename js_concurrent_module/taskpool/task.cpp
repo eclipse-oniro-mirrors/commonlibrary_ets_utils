@@ -852,9 +852,7 @@ napi_value Task::OnEnqueued(napi_env env, napi_callback_info cbinfo)
         return nullptr;
     }
 
-    napi_ref callbackRef = Helper::NapiHelper::CreateReference(env, args[0], 1);
-    task->onEnqueuedCallBackInfo_ = new ListenerCallBackInfo(env, callbackRef, nullptr);
-    task->onEnqueuedCallBackInfo_->type_ = "onEnqueued";
+    task->SetListenerCallBackInfo(task->onEnqueuedCallBackInfo_, env, args[0], ONENQUEUED_STR);
     return nullptr;
 }
 
@@ -892,10 +890,7 @@ napi_value Task::OnStartExecution(napi_env env, napi_callback_info cbinfo)
         return nullptr;
     }
 
-    napi_ref callbackRef = Helper::NapiHelper::CreateReference(env, args[0], 1);
-    task->onStartExecutionCallBackInfo_ = new ListenerCallBackInfo(env, callbackRef, nullptr);
-    task->onStartExecutionCallBackInfo_->type_ = "onStartExecution";
-
+    task->SetListenerCallBackInfo(task->onStartExecutionCallBackInfo_, env, args[0], ONSTARTEXECUTION_STR);
     return nullptr;
 }
 
@@ -933,9 +928,7 @@ napi_value Task::OnExecutionFailed(napi_env env, napi_callback_info cbinfo)
         return nullptr;
     }
 
-    napi_ref callbackRef = Helper::NapiHelper::CreateReference(env, args[0], 1);
-    task->onExecutionFailedCallBackInfo_ = new ListenerCallBackInfo(env, callbackRef, nullptr);
-    task->onExecutionFailedCallBackInfo_->type_ = "onExecutionFailed";
+    task->SetListenerCallBackInfo(task->onExecutionFailedCallBackInfo_, env, args[0], ONEXECUTIONFAILED_STR);
     return nullptr;
 }
 
@@ -973,9 +966,7 @@ napi_value Task::OnExecutionSucceeded(napi_env env, napi_callback_info cbinfo)
         return nullptr;
     }
 
-    napi_ref callbackRef = Helper::NapiHelper::CreateReference(env, args[0], 1);
-    task->onExecutionSucceededCallBackInfo_ = new ListenerCallBackInfo(env, callbackRef, nullptr);
-    task->onExecutionSucceededCallBackInfo_->type_ = "onExecutionSucceeded";
+    task->SetListenerCallBackInfo(task->onExecutionSucceededCallBackInfo_, env, args[0], ONEXECUTIONSUCCEEDED_STR);
     return nullptr;
 }
 
@@ -2305,5 +2296,18 @@ void Task::StoreEnqueueTime()
         addTime_ = ConcurrentHelper::GetMilliseconds();
     }
     TaskManager::GetInstance().StoreTaskEnqueueTime(taskId_, currentTime);
+}
+
+void Task::SetListenerCallBackInfo(ListenerCallBackInfo*& callBackInfo, napi_env env, napi_value callback,
+                                   const std::string& type)
+{
+    napi_ref callbackRef = Helper::NapiHelper::CreateReference(env, callback, 1);
+    std::lock_guard<std::recursive_mutex> lock(taskMutex_);
+    if (callBackInfo != nullptr) {
+        delete callBackInfo;
+        callBackInfo = nullptr;
+    }
+    callBackInfo = new ListenerCallBackInfo(env, callbackRef, nullptr);
+    callBackInfo->type_ = type;
 }
 } // namespace Commonlibrary::Concurrent::TaskPoolModule
