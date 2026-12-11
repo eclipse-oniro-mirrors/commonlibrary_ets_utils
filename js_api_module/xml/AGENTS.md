@@ -17,6 +17,7 @@ xml 模块提供 XML 解析与序列化：XmlSerializer（写元素/属性/声�
 | `native_module_xml.h` / `native_module_xml.cpp` | NAPI 模块注册与导出 | 🟡 导出面须与 d.ts 一致 |
 | `libxml.map` | 动态库导出符号裁剪 | 🔴 新增导出符号须同步维护 |
 | `BUILD.gn` / `tsconfig.json` | 构建配置 | 🟢 |
+| `test/test_xml_sax.cpp`、`test/test_xml_sax.h` | SAX 异步工作、取消与引用释放测试及共享夹具 | 🟢 |
 | `test/` | 单元测试 | 🟢 |
 
 ## 3. 知识路由

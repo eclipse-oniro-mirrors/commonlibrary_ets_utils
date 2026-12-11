@@ -80,6 +80,9 @@ void XmlSAXParser::Cleanup()
         callbacks_ = nullptr;
     }
 
+    // Chunks that are still queued need the parser context, so TryCleanup only gets here once the
+    // queue is empty. It can only be non-empty on the destructor path; the works are deleted there
+    // so that they are not leaked.
     std::queue<AsyncParseWorkData*> tmpQueue;
     {
         std::lock_guard<std::mutex> lock(dataQueueMutex_);
@@ -95,8 +98,11 @@ void XmlSAXParser::Cleanup()
     }
 
     isInitialized_ = false;
-    if (refCount_ > 0) {
-        napi_reference_unref(env_, ref_, &refCount_);
+    if (hasSessionRef_) {
+        hasSessionRef_ = false;
+        if (ref_ != nullptr) {
+            napi_reference_unref(env_, ref_, &refCount_);
+        }
     }
 }
 
@@ -127,10 +133,23 @@ bool XmlSAXParser::InitParserContext()
         return false;
     }
 
-    isInitialized_ = true;
-    if (refCount_ == 0) {
-        napi_reference_ref(env_, ref_, &refCount_);
+    // The reference keeps the JS object, and with it the parser, alive for the session. The first
+    // session uses the strong reference created together with ref_ (napi_wrap_s); every later
+    // session takes a new one, because Cleanup released the previous one.
+    if (!hasSessionRef_) {
+        uint32_t refCount = 0;
+        if (napi_reference_ref(env_, ref_, &refCount) != napi_ok) {
+            xmlFreeParserCtxt(parserCtxt_);
+            parserCtxt_ = nullptr;
+            error_ = "Failed to reference the parser";
+            HILOG_ERROR("XmlSAXParser: %{public}s", error_.c_str());
+            return false;
+        }
+        refCount_ = refCount;
+        hasSessionRef_ = true;
     }
+
+    isInitialized_ = true;
     return true;
 }
 
@@ -145,6 +164,12 @@ void XmlSAXParser::ExtractCallback(napi_env env, napi_value handler,
     napi_value callback = nullptr;
     napi_status status = napi_get_named_property(env, handler, propertyName, &callback);
     if (status != napi_ok) {
+        callbackRef = nullptr;
+        return;
+    }
+    // A property that is not a function means the handler does not provide this callback.
+    napi_valuetype callbackType = napi_undefined;
+    if (napi_typeof(env, callback, &callbackType) != napi_ok || callbackType != napi_function) {
         callbackRef = nullptr;
         return;
     }
@@ -271,76 +296,139 @@ napi_value XmlSAXParser::CreateAttributesMap(napi_env env, const std::map<std::s
     return attributesMap;
 }
 
+void XmlSAXParser::RejectDeferred(napi_env env, napi_deferred deferred, const char* message)
+{
+    napi_value error = nullptr;
+    napi_create_string_utf8(env, message, NAPI_AUTO_LENGTH, &error);
+    napi_reject_deferred(env, deferred, error);
+}
+
 void XmlSAXParser::ProcessChunkQueue(ChunkData chunkData)
 {
-    AsyncParseWorkData* workData = new AsyncParseWorkData();
-    workData->parser = this;
-    workData->chunk = chunkData.chunk;
-    workData->isFinal = chunkData.isFinal;
-    workData->asyncWork = nullptr;
-    workData->deferred = chunkData.deferred;
+    napi_env env = callbacks_->env;
+    napi_deferred deferred = chunkData.deferred;
 
-    uv_loop_t* loop = nullptr;
-    napi_get_uv_event_loop(callbacks_->env, &loop);
+    auto* workData = new (std::nothrow) AsyncParseWorkData();
+    if (workData == nullptr) {
+        FailSubmission(env, deferred, "Failed to allocate async work");
+        return;
+    }
+    workData->parser = this;
+    workData->chunk = std::move(chunkData.chunk);
+    workData->isFinal = chunkData.isFinal;
+    workData->deferred = deferred;
+    workData->isOwned = true;
+
+    napi_value resourceName = nullptr;
+    napi_status status = napi_create_string_utf8(env, "XmlSAXParser::Parse", NAPI_AUTO_LENGTH, &resourceName);
+    if (status == napi_ok) {
+        status = napi_create_async_work(env, nullptr, resourceName, ExecuteParse, CompleteParse, workData,
+                                        &workData->asyncWork);
+    }
+    if (status != napi_ok) {
+        delete workData;
+        FailSubmission(env, deferred, "Failed to create async work");
+        return;
+    }
+
+    // The work keeps the JS object, and with it the parser, alive until the work has been settled.
+    // The reference is taken before the work is published, so that no thread can reach the work
+    // data through a parser that could be collected already.
+    uint32_t refCount = 0;
+    if (napi_reference_ref(env, ref_, &refCount) != napi_ok) {
+        napi_delete_async_work(env, workData->asyncWork);
+        delete workData;
+        FailSubmission(env, deferred, "Failed to reference the parser");
+        return;
+    }
+    refCount_ = refCount;
 
     {
         std::lock_guard<std::mutex> lock(dataQueueMutex_);
-        workDataQueue_.push(workData);
+        // ExecuteParse takes the same lock, so only successfully submitted chunks become visible.
+        status = napi_queue_async_work_with_qos(env, workData->asyncWork, napi_qos_user_initiated);
+        if (status == napi_ok) {
+            workDataQueue_.push(workData);
+            return;
+        }
     }
 
-    napi_value resourceName = nullptr;
-    napi_create_string_utf8(callbacks_->env, "XmlSAXParser::Parse", NAPI_AUTO_LENGTH, &resourceName);
-    
-    napi_create_async_work(callbacks_->env, nullptr, resourceName, ExecuteParse, CompleteParse,
-                           workData, &workData->asyncWork);
-    
-    napi_queue_async_work_with_qos(callbacks_->env, workData->asyncWork, napi_qos_user_initiated);
+    napi_delete_async_work(env, workData->asyncWork);
+    delete workData;
+    FailSubmission(env, deferred, "Failed to queue async work");
+    ReleaseWorkRef(env);
 }
 
 void XmlSAXParser::ExecuteParse(napi_env env, void* data)
 {
-    XmlSAXParser* parser = static_cast<AsyncParseWorkData*>(data)->parser;
-    bool expected = false;
-    if (!parser->isExecuting_.compare_exchange_strong(expected, true)) {
+    AsyncParseWorkData* workData = static_cast<AsyncParseWorkData*>(data);
+    XmlSAXParser* parser = workData->parser;
+
+    std::unique_lock<std::mutex> lock(parser->dataQueueMutex_);
+    if (parser->isExecuting_.load(std::memory_order_relaxed)) {
+        // The active worker will also parse this chunk.
         return;
     }
-    std::queue<AsyncParseWorkData*> tmpQueue;
-    {
-        std::lock_guard<std::mutex> lock(parser->dataQueueMutex_);
+    parser->isExecuting_.store(true, std::memory_order_relaxed);
+    while (!parser->workDataQueue_.empty()) {
+        std::queue<AsyncParseWorkData*> tmpQueue;
         std::swap(parser->workDataQueue_, tmpQueue);
+        lock.unlock();
+        while (!tmpQueue.empty()) {
+            AsyncParseWorkData* current = tmpQueue.front();
+            tmpQueue.pop();
+            parser->ParseChunk(current);
+        }
+        lock.lock();
     }
-    bool sawFinalChunk = false;
-    while (!tmpQueue.empty()) {
-        AsyncParseWorkData* workData = tmpQueue.front();
-        tmpQueue.pop();
-        int parseResult = xmlParseChunk(parser->parserCtxt_, workData->chunk.c_str(),
+    // Keep the queue locked between observing it empty and handing off to the next worker.
+    parser->isExecuting_.store(false, std::memory_order_release);
+}
+
+void XmlSAXParser::ParseChunk(AsyncParseWorkData* workData)
+{
+    if (workData->isCancelled_.load(std::memory_order_acquire)) {
+        // The execute callback of a cancelled work does not run; the chunk is reached here by the
+        // thread that parses another work of the same parser.
+        workData->error = "XML parsing failed: async work was cancelled";
+        hasParseError_.store(true, std::memory_order_release);
+    } else if (parserCtxt_ == nullptr) {
+        workData->error = "XML parsing failed: parser is closed";
+        hasParseError_.store(true, std::memory_order_release);
+        HILOG_ERROR("XmlSAXParser::ParseChunk: %{public}s", workData->error.c_str());
+    } else {
+        int parseResult = xmlParseChunk(parserCtxt_, workData->chunk.c_str(),
                                         static_cast<int>(workData->chunk.length()),
                                         workData->isFinal ? 1 : 0);
         if (workData->isFinal) {
-            sawFinalChunk = true;
+            isParseComplete_.store(true, std::memory_order_release);
         }
         if (parseResult != 0) {
-            parser->hasParseError_.store(true, std::memory_order_release);
+            hasParseError_.store(true, std::memory_order_release);
             workData->error = "XML parsing failed";
-            if (parser->parserCtxt_->lastError.message != nullptr) {
+            if (parserCtxt_->lastError.message != nullptr) {
                 workData->error += ": ";
-                workData->error += parser->parserCtxt_->lastError.message;
+                workData->error += parserCtxt_->lastError.message;
             }
-            HILOG_ERROR("XmlSAXParser::ExecuteParse: %{public}s", workData->error.c_str());
+            HILOG_ERROR("XmlSAXParser::ParseChunk: %{public}s", workData->error.c_str());
         }
     }
-    parser->isExecuting_ = false;
-    bool needExecuteAgain = false;
+
+    if (!workData->isOwned) {
+        // The caller keeps the ownership of the work data and settles it in CompleteParse.
+        return;
+    }
+    // Report the parsing party. The work data stays alive until both parties have reported.
+    if (workData->pendingParties_.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+        // The complete callback of this work has not run yet; it settles the work.
+        return;
+    }
+    // The complete callback has run already, so the work is settled by the JS thread.
     {
-        std::lock_guard<std::mutex> lock(parser->dataQueueMutex_);
-        needExecuteAgain = !parser->workDataQueue_.empty();
+        std::lock_guard<std::mutex> lock(settleMutex_);
+        worksToSettle_.push_back(workData);
     }
-    if (needExecuteAgain) {
-        ExecuteParse(env, data);
-    }
-    if (sawFinalChunk) {
-        parser->isParseComplete_.store(true, std::memory_order_release);
-    }
+    uv_async_send(asyncHandle);
 }
 
 bool XmlSAXParser::HandleParseError(napi_env env, AsyncParseWorkData* workData)
@@ -370,18 +458,97 @@ void XmlSAXParser::CleanupWorkDataOnClose(uv_handle_t* handle)
     }
 }
 
+void XmlSAXParser::SettleWork(napi_env env, AsyncParseWorkData* workData)
+{
+    // A cancelled work is rejected whatever its chunk's parse result: the cancel flag may have been
+    // set after the parsing thread had parsed the chunk already. Settlement only runs on the JS
+    // thread, after the parsing thread has stopped using the work data.
+    if (workData->isOwned && workData->isCancelled_.load(std::memory_order_acquire)) {
+        workData->error = "XML parsing failed: async work was cancelled";
+    }
+    if (!HandleParseError(env, workData)) {
+        HandleParseSuccess(env, workData);
+    }
+}
+
+void XmlSAXParser::ReleaseWorkRef(napi_env env)
+{
+    napi_reference_unref(env, ref_, &refCount_);
+}
+
+void XmlSAXParser::FailSubmission(napi_env env, napi_deferred deferred, const char* message)
+{
+    HILOG_ERROR("XmlSAXParser::ProcessChunkQueue: %{public}s", message);
+    RejectDeferred(env, deferred, message);
+    // The chunk is lost, so the stream cannot continue. The session reference and the parser
+    // context are released by the cleanup as soon as nothing is parsed or waiting any more.
+    hasParseError_.store(true, std::memory_order_release);
+    TryCleanup();
+}
+
+bool XmlSAXParser::WithdrawQueuedWork(std::queue<AsyncParseWorkData*>& queue, AsyncParseWorkData* workData)
+{
+    std::queue<AsyncParseWorkData*> remaining;
+    bool found = false;
+    while (!queue.empty()) {
+        AsyncParseWorkData* current = queue.front();
+        queue.pop();
+        if (current == workData) {
+            found = true;
+        } else {
+            remaining.push(current);
+        }
+    }
+    queue.swap(remaining);
+    return found;
+}
+
 void XmlSAXParser::CompleteParse(napi_env env, napi_status status, void* data)
 {
     AsyncParseWorkData* workData = static_cast<AsyncParseWorkData*>(data);
     XmlSAXParser* parser = workData->parser;
+    napi_async_work asyncWork = workData->asyncWork;
 
-    bool hasError = parser->HandleParseError(env, workData);
-    if (!hasError) {
-        parser->HandleParseSuccess(env, workData);
+    if (!workData->isOwned) {
+        // The caller keeps the ownership of the work data.
+        napi_delete_async_work(env, asyncWork);
+        parser->SettleWork(env, workData);
+        parser->TryCleanup();
+        return;
     }
 
-    napi_delete_async_work(env, workData->asyncWork);
+    napi_delete_async_work(env, asyncWork);
+
+    if (status != napi_ok) {
+        workData->isCancelled_.store(true, std::memory_order_release);
+        // The execute callback of a cancelled work does not run. If its chunk is still waiting in
+        // the queue, no thread has taken it for parsing: withdraw the chunk and settle it now.
+        bool withdrawn = false;
+        {
+            std::lock_guard<std::mutex> lock(parser->dataQueueMutex_);
+            withdrawn = WithdrawQueuedWork(parser->workDataQueue_, workData);
+        }
+        if (withdrawn) {
+            workData->error = "XML parsing failed: async work was cancelled";
+            parser->hasParseError_.store(true, std::memory_order_release);
+            parser->SettleWork(env, workData);
+            delete workData;
+            parser->TryCleanup();
+            parser->ReleaseWorkRef(env);
+            return;
+        }
+    }
+
+    // Report the complete party; see AsyncParseWorkData::pendingParties_.
+    if (workData->pendingParties_.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+        // The chunk has not been parsed yet. The thread that parses it reports the other party in
+        // ParseChunk and moves the work to worksToSettle_, where ProcessCallbackQueue settles it.
+        return;
+    }
+    parser->SettleWork(env, workData);
+    delete workData;
     parser->TryCleanup();
+    parser->ReleaseWorkRef(env);
 }
 
 void XmlSAXParser::AsyncCallback(uv_async_t* handle)
@@ -401,8 +568,9 @@ void XmlSAXParser::QueueCallback(const SAXCallbackData& callbackData)
 
 void XmlSAXParser::ProcessCallbackQueue()
 {
+    napi_env env = env_;
     napi_handle_scope scope = nullptr;
-    napi_open_handle_scope(env_, &scope);
+    napi_open_handle_scope(env, &scope);
 
     std::queue<SAXCallbackData> tmpQueue;
     {
@@ -413,11 +581,31 @@ void XmlSAXParser::ProcessCallbackQueue()
     while (!tmpQueue.empty()) {
         SAXCallbackData callbackData = tmpQueue.front();
         tmpQueue.pop();
-        CallJSCallbackFromData(env_, callbackData);
+        CallJSCallbackFromData(env, callbackData);
+    }
+
+    // Works whose chunk was parsed after their complete callback had already run. The async handle
+    // is shared with the SAX events, so a single send delivers both. The async work of each of them
+    // was deleted by its complete callback already.
+    std::vector<AsyncParseWorkData*> works;
+    {
+        std::lock_guard<std::mutex> lock(settleMutex_);
+        works.swap(worksToSettle_);
+    }
+    for (AsyncParseWorkData* workData : works) {
+        SettleWork(env, workData);
+        // Keep the last work reference until all accesses to the parser have finished.
+        if (workData != works.back()) {
+            ReleaseWorkRef(env);
+        }
+        delete workData;
     }
 
     TryCleanup();
-    napi_close_handle_scope(env_, scope);
+    napi_close_handle_scope(env, scope);
+    if (!works.empty()) {
+        ReleaseWorkRef(env);
+    }
 }
 
 napi_value XmlSAXParser::CreateStringValue(napi_env env, const std::string& str)
@@ -522,6 +710,10 @@ void XmlSAXParser::CallCharactersCallback(napi_env env, const SAXCallbackData& c
 
 void XmlSAXParser::CallJSCallbackFromData(napi_env env, const SAXCallbackData& callbackData)
 {
+    // SAX events queued before the cleanup and dispatched after it have no callbacks any more.
+    if (callbacks_ == nullptr) {
+        return;
+    }
     switch (callbackData.type) {
         case SAXCallbackType::START_DOCUMENT:
             if (callbacks_->startDocumentRef != nullptr) {
@@ -644,6 +836,21 @@ void XmlSAXParser::CharactersCallback(void* userData, const xmlChar* ch, int len
 
 void XmlSAXParser::TryCleanup()
 {
+    std::lock_guard<std::mutex> lock(cleanupMutex_);
+    // Gate 0: no thread is parsing chunks. isExecuting_ is read under dataQueueMutex_, the mutex
+    // in which the parsing thread takes and gives back its role, so the parser context cannot be
+    // released while xmlParseChunk runs.
+    {
+        std::lock_guard<std::mutex> lock(dataQueueMutex_);
+        if (isExecuting_.load(std::memory_order_acquire)) {
+            return;
+        }
+        // Chunks that are queued but not parsed yet still need the parser context.
+        if (!workDataQueue_.empty()) {
+            return;
+        }
+    }
+
     // Gate 1: the parse session must be finished - either the final chunk was
     // parsed or a parse error ended the session.
     if (!isParseComplete_.load(std::memory_order_acquire) &&
@@ -669,7 +876,6 @@ void XmlSAXParser::TryCleanup()
             return;
         }
     }
-    std::lock_guard<std::mutex> lock(cleanupMutex_);
     if (parserCtxt_ == nullptr && callbacks_ == nullptr) {
         return;
     }

@@ -68,6 +68,15 @@ struct AsyncParseWorkData {
     std::string chunk;
     bool isFinal;
     std::string error;
+    // Lifetime of a work queued by XmlSAXParser::ProcessChunkQueue (isOwned == true): two parties
+    // report once each - the parsing thread when the chunk has been parsed or abandoned
+    // (XmlSAXParser::ParseChunk) and the JS thread when the NAPI complete callback has run
+    // (XmlSAXParser::CompleteParse). The party that reports second settles the promise, drops the
+    // reference that keeps the parser alive and deletes the work data. Work data created otherwise
+    // (isOwned == false) is settled by CompleteParse at once and is never deleted by the parser.
+    bool isOwned {false};
+    std::atomic<uint32_t> pendingParties_ {2};
+    std::atomic_bool isCancelled_ {false};
 };
 
 struct ChunkData {
@@ -140,6 +149,10 @@ public:
 
     uint32_t refCount_ = 1;
     napi_ref ref_ {};
+    // Whether the reference that keeps the parser alive for a parse session is currently held. It is
+    // tracked separately from refCount_ because the references of the queued works are counted
+    // there as well.
+    bool hasSessionRef_ = true;
 
 private:
     /**
@@ -226,6 +239,20 @@ private:
     static void ExecuteChunkParse(napi_env env, void* data);
     static void CompleteChunkParse(napi_env env, napi_status status, void* data);
 
+    // Parses one queued chunk on the parsing thread and reports the parsing party of the work
+    // (see AsyncParseWorkData::pendingParties_).
+    void ParseChunk(AsyncParseWorkData* workData);
+    // Resolves or rejects the promise of workData according to workData->error.
+    void SettleWork(napi_env env, AsyncParseWorkData* workData);
+    // Drops the reference taken for a work in ProcessChunkQueue.
+    void ReleaseWorkRef(napi_env env);
+    // Ends the parse session after a chunk could not be submitted: rejects the promise, marks the
+    // session as failed and runs the cleanup once no thread parses and no chunk is waiting.
+    void FailSubmission(napi_env env, napi_deferred deferred, const char* message);
+    static void RejectDeferred(napi_env env, napi_deferred deferred, const char* message);
+    // Removes workData from queue, which keeps the order of the other entries.
+    static bool WithdrawQueuedWork(std::queue<AsyncParseWorkData*>& queue, AsyncParseWorkData* workData);
+
     xmlParserCtxtPtr parserCtxt_;
     SAXCallbackRefs* callbacks_;
     std::string error_;
@@ -233,12 +260,19 @@ private:
     bool isInitialized_;
 
     uv_async_t* asyncHandle;
+    // Set while a thread parses queued chunks. It is stored and read under dataQueueMutex_ so that
+    // TryCleanup cannot release the parser context between two xmlParseChunk calls of that thread.
     std::atomic_bool isExecuting_ = false;
     std::mutex dataQueueMutex_;
     std::queue<AsyncParseWorkData*> workDataQueue_;
 
     std::mutex callbackQueueMutex_;
     std::queue<SAXCallbackData> callbackQueue_;
+
+    // Works whose chunk was parsed after their complete callback had already run. The parsing
+    // thread moves them here; ProcessCallbackQueue settles them on the JS thread.
+    std::mutex settleMutex_;
+    std::vector<AsyncParseWorkData*> worksToSettle_;
 
     std::atomic_bool isParseComplete_ = false;
     std::atomic_bool endDocumentHandled_ = false;
