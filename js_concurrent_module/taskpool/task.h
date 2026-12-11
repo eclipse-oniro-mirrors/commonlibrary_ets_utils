@@ -223,6 +223,7 @@ public:
     void DiscardAsyncRunnerTask(DiscardTaskMessage* message);
     void DiscardInner(DiscardTaskMessage* message);
     void ReleaseData();
+    void ReleaseTaskInfo();
     void DisposeCanceledTask();
     Worker* GetWorker() const;
     napi_env GetEnv() const;

@@ -1949,6 +1949,18 @@ void Task::ReleaseData()
         delete currentTaskInfo_;
         currentTaskInfo_ = nullptr;
     }
+    ClearTimeoutTimer();
+}
+
+void Task::ReleaseTaskInfo()
+{
+    std::lock_guard<std::recursive_mutex> lock(taskMutex_);
+    if (currentTaskInfo_ == nullptr) {
+        return;
+    }
+    reinterpret_cast<NativeEngine*>(env_)->DecreaseSubEnvCounter();
+    delete currentTaskInfo_;
+    currentTaskInfo_ = nullptr;
 }
 
 void Task::DisposeCanceledTask()
@@ -2217,6 +2229,10 @@ void Task::ClearTimeoutTimer()
     std::lock_guard<std::recursive_mutex> lock(taskMutex_);
     if (!IsTimeoutTask() || timer_ == nullptr || IsTimeoutState()) {
         return;
+    }
+    if (timer_->data != nullptr) {
+        delete reinterpret_cast<TaskTimeoutMessage*>(timer_->data);
+        timer_->data = nullptr;
     }
     uv_timer_stop(timer_);
     ConcurrentHelper::UvHandleClose(timer_);

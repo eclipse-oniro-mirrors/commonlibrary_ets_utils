@@ -92,46 +92,55 @@ void AsyncRunner::LogRunnerConstructorInnerReturn(napi_status status)
     HILOG_ERROR("taskpool:: AsyncRunnerConstructorInner napi_wrap return value is %{public}d.", status);
 }
 
-napi_value AsyncRunner::Execute(napi_env env, napi_callback_info cbinfo)
+bool AsyncRunner::CheckExecuteParams(napi_env env, napi_callback_info cbinfo, napi_value& napiTask,
+                                     AsyncRunner*& asyncRunner, Task*& task)
 {
     size_t argc = 2; // 2 : task, Priority
-    napi_value args[2];
+    napi_value args[2]; // 2 : task, Priority
     napi_value thisVar;
     napi_get_cb_info(env, cbinfo, &argc, args, &thisVar, nullptr);
     if (argc < 1 || argc > 2) { // 2 : task, Priority
         ErrorHelper::ThrowError(env, ErrorHelper::TYPE_ERROR,
             ("Parameter error. Incorrect parameter count. Expected: 1 to 2, Actual: " + std::to_string(argc) +
              ". The numbers of execute's params not more than two or less one.").c_str());
-        return nullptr;
+        return false;
     }
-    napi_value napiTask = args[0];
+    napiTask = args[0];
     napi_value napiPriority = nullptr;
     if (argc > 1) {
         napiPriority = args[1];
     }
     if (!CheckExecuteArgs(env, napiTask, napiPriority)) {
-        return nullptr;
+        return false;
     }
-
-    AsyncRunner* asyncRunner = nullptr;
     napi_unwrap(env, thisVar, reinterpret_cast<void**>(&asyncRunner));
     if (asyncRunner == nullptr) {
-        return nullptr;
+        return false;
     }
-    Task* task = nullptr;
     napi_unwrap(env, napiTask, reinterpret_cast<void**>(&task));
     if (task == nullptr) {
         ErrorHelper::ThrowError(env, ErrorHelper::TYPE_ERROR,
             "Parameter error. Param[0] type mismatch. Expected: task, Actual: object. "
             "The type of execute's param must be task.");
-        return nullptr;
+        return false;
     }
     if (!task->CanForAsyncRunner(env)) {
-        return nullptr;
+        return false;
     }
     if (napiPriority != nullptr) {
         uint32_t priority = NapiHelper::GetUint32Value(env, napiPriority);
         task->asyncTaskPriority_ = static_cast<Priority>(priority);
+    }
+    return true;
+}
+
+napi_value AsyncRunner::Execute(napi_env env, napi_callback_info cbinfo)
+{
+    napi_value napiTask = nullptr;
+    AsyncRunner* asyncRunner = nullptr;
+    Task* task = nullptr;
+    if (!CheckExecuteParams(env, cbinfo, napiTask, asyncRunner, task)) {
+        return nullptr;
     }
     task->runnerId_ = asyncRunner->runnerId_;
     napi_value promise = task->GetTaskInfoPromise(env, napiTask, TaskType::ASYNCRUNNER_TASK, task->asyncTaskPriority_);
@@ -139,6 +148,7 @@ napi_value AsyncRunner::Execute(napi_env env, napi_callback_info cbinfo)
         return nullptr;
     }
     if (!AsyncRunnerManager::GetInstance().FindRunnerAndRef(asyncRunner->runnerId_)) {
+        task->ReleaseTaskInfo();
         return nullptr;
     }
     if (!AddTasksToAsyncRunner(asyncRunner, task)) {

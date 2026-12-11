@@ -733,6 +733,7 @@ void TaskManager::RunTaskManager()
     uv_run(loop_, UV_RUN_DEFAULT);
     if (loop_ != nullptr) {
         uv_loop_delete(loop_);
+        loop_ = nullptr;
     }
 }
 
@@ -841,6 +842,11 @@ void TaskManager::NotifyWorkerIdle(Worker* worker)
 void TaskManager::NotifyWorkerCreated(Worker* worker)
 {
     NotifyWorkerIdle(worker);
+    expandingCount_--;
+}
+
+void TaskManager::NotifyWorkerCreateFailed()
+{
     expandingCount_--;
 }
 
@@ -1094,8 +1100,7 @@ void TaskManager::CreateWorkers(napi_env env, uint32_t num)
     HILOG_DEBUG("taskpool:: CreateWorkers, num:%{public}u", num);
     for (uint32_t i = 0; i < num; i++) {
         expandingCount_++;
-        auto worker = Worker::WorkerConstructor(env);
-        NotifyWorkerAdded(worker);
+        Worker::WorkerConstructor(env);
     }
     CountTraceForWorker();
 }
@@ -1184,6 +1189,10 @@ void TaskManager::ExecuteSendData(napi_env env, TaskResultInfo* resultInfo, uint
 {
     auto [hostEnv, priority] = GetTaskEnvAndPriority(taskId);
     if (hostEnv == nullptr) {
+        if (resultInfo != nullptr && resultInfo->serializationArgs != nullptr) {
+            napi_delete_serialization_data(env, resultInfo->serializationArgs);
+            resultInfo->serializationArgs = nullptr;
+        }
         delete resultInfo;
         return;
     }
@@ -1192,6 +1201,10 @@ void TaskManager::ExecuteSendData(napi_env env, TaskResultInfo* resultInfo, uint
     if (iter == callbackTable_.end() || iter->second == nullptr) {
         HILOG_ERROR("taskpool:: the callback in SendData is not registered on the host side");
         ErrorHelper::ThrowError(env, ErrorHelper::ERR_NOT_REGISTERED);
+        if (resultInfo != nullptr && resultInfo->serializationArgs != nullptr) {
+            napi_delete_serialization_data(env, resultInfo->serializationArgs);
+            resultInfo->serializationArgs = nullptr;
+        }
         delete resultInfo;
         return;
     }
@@ -1210,6 +1223,10 @@ void TaskManager::ExecuteSendData(napi_env env, TaskResultInfo* resultInfo, uint
         HILOG_ERROR("taskpool:: failed to send event to the host side");
         --callbackInfo->refCount;
         workerEngine->DecreaseListeningCounter();
+        if (resultInfo != nullptr && resultInfo->serializationArgs != nullptr) {
+            napi_delete_serialization_data(env, resultInfo->serializationArgs);
+            resultInfo->serializationArgs = nullptr;
+        }
         delete resultInfo;
     }
 }

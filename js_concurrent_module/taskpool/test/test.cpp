@@ -15,6 +15,9 @@
 
 #include "test.h"
 
+#include <chrono>
+#include <thread>
+
 #include "async_runner.h"
 #include "napi/native_api.h"
 #include "napi/native_node_api.h"
@@ -1374,6 +1377,29 @@ uint32_t NativeEngineTest::NotifyDependencyTaskInfoWithNoDependency(napi_env env
 void NativeEngineTest::CleanupTaskManager()
 {
     TaskManager& taskManager = TaskManager::GetInstance();
+    int maxRetry = 20; // 20 * 50ms = 1s upper bound
+    auto retryInterval = std::chrono::milliseconds(50); // 50: 50ms
+    bool allWorkersExited = false;
+    for (int i = 0; i < maxRetry; i++) {
+        size_t workerNum = 0;
+        {
+            std::lock_guard<std::recursive_mutex> lock(taskManager.workersMutex_);
+            workerNum = taskManager.workers_.size();
+            if (workerNum == 0) {
+                allWorkersExited = true;
+                break;
+            }
+            for (auto* worker : taskManager.workers_) {
+                if (worker != nullptr) {
+                    worker->PostReleaseSignal();
+                }
+            }
+        }
+        std::this_thread::sleep_for(retryInterval);
+    }
+    if (allWorkersExited) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200)); // 200: 200ms
+    }
     if (taskManager.loop_ != nullptr) {
         uv_stop(taskManager.loop_);
     }
@@ -1381,5 +1407,40 @@ void NativeEngineTest::CleanupTaskManager()
     taskManager.expandTimer_ = nullptr;
     taskManager.dispatchHandle_ = nullptr;
     taskManager.loop_ = nullptr;
+}
+
+bool NativeEngineTest::ExecuteInThreadRuntimeCreateFail(napi_env env)
+{
+    Worker* worker = new Worker(env);
+    worker->hostEnv_ = nullptr;
+    TaskManager& taskManager = TaskManager::GetInstance();
+    taskManager.workers_.insert(worker);
+    Worker::ExecuteInThread(worker);
+    return taskManager.workers_.count(worker) == 0;
+}
+
+bool NativeEngineTest::StopTaskManagerLoop()
+{
+    TaskManager& taskManager = TaskManager::GetInstance();
+    int maxRetry = 100; // 100 * 50ms = 5s upper bound
+    auto retryInterval = std::chrono::milliseconds(50); // 50: 50ms
+    for (int i = 0; i < maxRetry; i++) {
+        if (taskManager.loop_ != nullptr) {
+            break;
+        }
+        std::this_thread::sleep_for(retryInterval);
+    }
+    if (taskManager.loop_ == nullptr) {
+        return false;
+    }
+    uv_stop(taskManager.loop_);
+    uv_async_send(taskManager.dispatchHandle_);
+    for (int i = 0; i < maxRetry; i++) {
+        if (taskManager.loop_ == nullptr) {
+            return true;
+        }
+        std::this_thread::sleep_for(retryInterval);
+    }
+    return false;
 }
 } // namespace Commonlibrary::Concurrent::TaskPoolModule

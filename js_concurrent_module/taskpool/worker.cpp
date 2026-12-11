@@ -70,6 +70,9 @@ Worker* Worker::WorkerConstructor(napi_env env)
 {
     HITRACE_HELPER_METER_NAME("TaskWorkerConstructor: [Add Thread]");
     Worker* worker = new Worker(env);
+    // Store the worker before starting its thread: when the thread fails to start it removes
+    // and deletes itself, and storing after the spawn could re-insert the dangling pointer.
+    TaskManager::GetInstance().NotifyWorkerAdded(worker);
     worker->StartExecuteInThread();
     return worker;
 }
@@ -227,6 +230,10 @@ void Worker::ExecuteInThread(const void* data)
         napi_create_runtime(worker->hostEnv_, &worker->workerEnv_);
         if (worker->workerEnv_ == nullptr) {
             HILOG_ERROR("taskpool:: worker create runtime failed");
+            TaskManager::GetInstance().RemoveWorker(worker);
+            TaskManager::GetInstance().NotifyWorkerCreateFailed();
+            delete worker;
+            worker = nullptr;
             return;
         }
         #if defined(ENABLE_CONCURRENCY_INTEROP)
@@ -238,8 +245,16 @@ void Worker::ExecuteInThread(const void* data)
         workerEngine->InitTaskPoolThread(worker->workerEnv_, Worker::TaskResultCallback);
     }
     uv_loop_t* loop = worker->GetWorkerLoop();
-    if (loop == nullptr) {
+    if (loop == nullptr) { // LOCV_EXCL_BR_LINE
         HILOG_ERROR("taskpool:: loop is nullptr");
+#if defined(ENABLE_CONCURRENCY_INTEROP)
+        TaskManager::GetInstance().DetachWorkerFromAniVm(worker);
+#endif
+        TaskManager::GetInstance().RemoveWorker(worker);
+        TaskManager::GetInstance().NotifyWorkerCreateFailed();
+        worker->ReleaseWorkerThreadContent();
+        delete worker;
+        worker = nullptr;
         return;
     }
     // save the worker tid
@@ -265,6 +280,8 @@ void Worker::ExecuteInThread(const void* data)
         worker->RunLoop();
     } else {
         HILOG_ERROR("taskpool:: Worker PrepareForWorkerInstance fail");
+        TaskManager::GetInstance().NotifyWorkerCreateFailed();
+        worker->CloseHandles();
     }
 #if defined(ENABLE_CONCURRENCY_INTEROP)
     TaskManager::GetInstance().DetachWorkerFromAniVm(worker);

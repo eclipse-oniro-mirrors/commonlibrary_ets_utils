@@ -72,7 +72,8 @@ enum class WorkerHostExitState {
     LIMIT_AND_MAIN,
     MAIN_AND_NOT_LIMIT,
     HOST_AND_NOT_LIMIT,
-    NOT_LIMIT_AND_MAIN
+    NOT_LIMIT_AND_MAIN,
+    HOST_AND_NOT_MAIN
 };
 
 class ArkRuntimeChecker {
@@ -890,6 +891,16 @@ public:
         worker->PostMessageToHostInner(nullptr);
     }
 
+    static void PostMessageToHostInnerWithInvalidHost(Worker *worker, napi_env env, MessageDataType data)
+    {
+        napi_env savedWorkerEnv = worker->workerEnv_;
+        worker->workerEnv_ = env;
+        worker->hostEnv_ = nullptr;
+        worker->PostMessageToHostInner(data);
+        worker->hostEnv_ = env;
+        worker->workerEnv_ = savedWorkerEnv;
+    }
+
     static void RemoveListenerInner(Worker *worker, napi_env env)
     {
         worker->RemoveListenerInner(env, "onmessage", nullptr);
@@ -1126,6 +1137,10 @@ public:
                 worker->isMainThreadWorker_ = false;
                 worker->isLimitedWorker_ = false;
                 worker->needOnExitCallback_ = false;
+                break;
+            case WorkerHostExitState::HOST_AND_NOT_MAIN:
+                worker->isMainThreadWorker_ = false;
+                worker->isHostEnvExited_ = true;
                 break;
             default:
                 break;
@@ -6143,6 +6158,16 @@ HWTEST_F(WorkersTest, HostOnExitTest006, testing::ext::TestSize.Level0)
     ASSERT_TRUE(exception == nullptr);
 }
 
+HWTEST_F(WorkersTest, HostOnExitTest007, testing::ext::TestSize.Level0)
+{
+    napi_env env = GetEnv();
+    Worker* worker = new Worker(env, nullptr);
+    WorkersTest::HostOnExitInner(worker, env, WorkerHostExitState::HOST_AND_NOT_MAIN);
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_TRUE(exception == nullptr);
+}
+
 HWTEST_F(WorkersTest, AddGlobalCallObject001, testing::ext::TestSize.Level0)
 {
     napi_env env = (napi_env)engine_;
@@ -7931,6 +7956,34 @@ HWTEST_F(WorkersTest, ParentPortListenerNullAndRemoveAllTest001, testing::ext::T
     EXPECT_EQ(WorkersTest::GetParentPortEventListenerCount(worker, type), 1);
     WorkersTest::ParentPortRemoveListenerInner(worker, env, type, nullptr);
     EXPECT_EQ(WorkersTest::GetParentPortEventListenerCount(worker, type), 0);
+
+    worker->EraseWorker();
+    ClearWorkerHandle(worker);
+    result = Worker_Terminate(env, global);
+    ASSERT_TRUE(result != nullptr);
+}
+
+HWTEST_F(WorkersTest, PostMessageToHostTest004, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    napi_value global;
+    napi_get_global(env, &global);
+    napi_value result = nullptr;
+    result = Worker_Constructor(env, global);
+    Worker* worker = nullptr;
+    napi_unwrap(env, result, reinterpret_cast<void**>(&worker));
+    ASSERT_NE(worker, nullptr);
+
+    napi_value numVal = nullptr;
+    ASSERT_CHECK_CALL(napi_create_uint32(env, 1000, &numVal)); // 1000: test number
+    napi_value undefined = nullptr;
+    napi_get_undefined(env, &undefined);
+    void* workerData = nullptr;
+    napi_status status = napi_serialize_inner(env, numVal, undefined, undefined, false, true, &workerData);
+    ASSERT_TRUE(status == napi_ok);
+    ASSERT_NE(workerData, nullptr);
+
+    WorkersTest::PostMessageToHostInnerWithInvalidHost(worker, env, workerData);
 
     worker->EraseWorker();
     ClearWorkerHandle(worker);

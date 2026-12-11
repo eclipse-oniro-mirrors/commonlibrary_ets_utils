@@ -76,7 +76,9 @@ public:
     // for worker state
     void NotifyWorkerIdle(Worker* worker);
     void NotifyWorkerCreated(Worker* worker);
+    void NotifyWorkerCreateFailed();
     void NotifyWorkerRunning(Worker* worker);
+    void NotifyWorkerAdded(Worker* worker);
     void RemoveWorker(Worker* worker);
     void RestoreWorker(Worker* worker);
 
@@ -201,7 +203,6 @@ private:
 
     void CreateWorkers(napi_env env, uint32_t num = 1);
     void NotifyExecuteTask();
-    void NotifyWorkerAdded(Worker* worker);
 
     // for load balance
     void RunTaskManager();
