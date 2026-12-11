@@ -32,7 +32,7 @@
 inline void ReportEtsUtilsSecurityFault(const std::string &funcName, const std::string &errorType,
                                         int32_t offset = -1, int32_t length = -1)
 {
-    HILOG_ERROR("EtsUtilsSecurityFault: %{public}s detected %{public}s, offset: %{public}d, length: %{public}d",
+    HILOG_DEBUG("EtsUtilsSecurityFault: %{public}s detected %{public}s, offset: %{public}d, length: %{public}d",
                 funcName.c_str(), errorType.c_str(), offset, length);
 #ifdef ENABLE_ETS_UTILS_HISYSEVENT
     HiSysEventWrite(OHOS::HiviewDFX::HiSysEvent::Domain::ARKTS_TASKPOOL,
@@ -51,7 +51,7 @@ inline void ReportEtsUtilsSecurityFault(const std::string &funcName, const std::
 inline void ReportEtsUtilsIncompatibleEvent(const std::string &funcName, const std::string &errorType,
                                             int32_t offset = -1, int32_t length = -1)
 {
-    HILOG_ERROR("EtsUtilsIncompatibleEvent: %{public}s detected %{public}s, offset: %{public}d, length: %{public}d",
+    HILOG_DEBUG("EtsUtilsIncompatibleEvent: %{public}s detected %{public}s, offset: %{public}d, length: %{public}d",
                 funcName.c_str(), errorType.c_str(), offset, length);
 #ifdef ENABLE_ETS_UTILS_HISYSEVENT
     HiSysEventWrite(OHOS::HiviewDFX::HiSysEvent::Domain::ARKTS_TASKPOOL,

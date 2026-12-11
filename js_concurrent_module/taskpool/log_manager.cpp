@@ -18,7 +18,7 @@
 namespace Commonlibrary::Concurrent::TaskPoolModule {
 static constexpr uint32_t MAX_LOG_SIZE = 50000;
 static constexpr uint32_t LOG_PRINT_SIZE = 450;
-static constexpr uint32_t WAITING_INTERVAL = 1000; // 1000: 1s
+static constexpr uint32_t WAITING_INTERVAL = 2000; // 2000: 2s
 
 void LogManager::PrintLog()
 {
