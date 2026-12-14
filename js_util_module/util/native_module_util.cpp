@@ -1873,9 +1873,8 @@ namespace OHOS::Util {
         size_t count = 0;
         napi_status status = napi_get_global_handle_count(env, &count);
         if (status != napi_ok) {
-            return ThrowError(env, "Parameter error. Param[0] type mismatch. "
-                "Expected: valid context, Actual: mismatched state. "
-                    "GetGlobalHandleCount: failed to get the global handle count.");
+            HILOG_ERROR("GetGlobalHandleCount:: failed to get the global handle count");
+            return nullptr;
         }
         napi_value result = nullptr;
         NAPI_CALL(env, napi_create_double(env, static_cast<double>(count), &result));
