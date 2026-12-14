@@ -102,7 +102,7 @@ public:
     std::recursive_mutex taskGroupMutex_ {};
     uv_async_t* onRejectResultSignal_ = nullptr;
     std::atomic<bool> isValid_ {true};
-    uint32_t timeout_ {0};
+    std::atomic<uint32_t> timeout_ {0};
     uv_timer_t* timer_ {nullptr}; // timeout timer
 };
 } // namespace Commonlibrary::Concurrent::TaskPoolModule

@@ -9683,3 +9683,35 @@ HWTEST_F(NativeEngineTest, TaskpoolTest433, testing::ext::TestSize.Level0)
     NativeEngineTest::InitTaskManager(env);
     ASSERT_TRUE(NativeEngineTest::StopTaskManagerLoop());
 }
+
+HWTEST_F(NativeEngineTest, TaskpoolTest434, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    TaskManager& taskManager = TaskManager::GetInstance();
+    AsyncRunnerManager& asyncRunnerManager = AsyncRunnerManager::GetInstance();
+    
+    Task* task = new Task();
+    task->env_ = env;
+    TaskInfo* taskInfo = new TaskInfo(env);
+    NapiHelper::CreatePromise(env, &taskInfo->deferred);
+    task->currentTaskInfo_ = taskInfo;
+    task->taskType_ = TaskType::ASYNCRUNNER_TASK;
+    taskManager.StoreTask(task);
+
+    std::string asyncName = "";
+    napi_value obj = NapiHelper::CreateObject(env);
+    AsyncRunner* asyncRunner = asyncRunnerManager.CreateOrGetGlobalRunner(env, obj, asyncName, 5, 0);
+    asyncRunner->runnerId_ = reinterpret_cast<uint64_t>(asyncRunner);
+    asyncRunnerManager.StoreRunner(asyncRunner->runnerId_, asyncRunner);
+    task->runnerId_ = asyncRunner->runnerId_;
+    napi_value obj2 = NapiHelper::CreateObject(env);
+    task->taskRef_ = NapiHelper::CreateReference(env, obj2, 1);
+    DiscardTaskMessage* message = new DiscardTaskMessage(task->env_, task->taskId_, 0, false);
+    task->DiscardInner(message);
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_EQ(exception, nullptr);
+    taskManager.RemoveTask(task->taskId_);
+    delete task;
+}

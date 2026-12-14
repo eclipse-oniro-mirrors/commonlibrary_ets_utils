@@ -1890,8 +1890,9 @@ void Task::DiscardInner(DiscardTaskMessage* message)
     if (task->currentTaskInfo_ == nullptr || task->currentTaskInfo_->deferred == nullptr) {
         HILOG_ERROR("taskpool:: DiscardInner currentTaskInfo_ or deferred is nullptr");
         ReportEtsUtilsIncompatibleEvent("Task::DiscardInner", "null-deferred");
+    } else {
+        napi_reject_deferred(task->env_, task->currentTaskInfo_->deferred, error);
     }
-    napi_reject_deferred(task->env_, task->currentTaskInfo_->deferred, error);
     DisposeCanceledTask();
 
     CloseHelp::DeletePointer(message, false);

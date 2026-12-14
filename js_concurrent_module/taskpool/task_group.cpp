@@ -309,13 +309,12 @@ bool TaskGroup::IsSameEnv(napi_env env)
 
 bool TaskGroup::IsTimeoutTaskGroup() const
 {
-    return timeout_;
+    return timeout_.load();
 }
 
 void TaskGroup::SetTimeout(uint32_t timeout)
 {
-    std::lock_guard<std::recursive_mutex> lock(taskGroupMutex_);
-    timeout_ = timeout;
+    timeout_.store(timeout);
 }
 bool TaskGroup::UpdateStateToTimeout()
 {
