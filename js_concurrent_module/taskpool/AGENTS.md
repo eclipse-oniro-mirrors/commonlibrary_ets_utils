@@ -50,6 +50,8 @@ TaskPool 是 ArkTS 并发任务调度模块：基于线程池的并行执行环�
 7. 禁止为通过测试删除或跳过既有用例
 8. 禁止未经协调修改 `../common/helper/` 共享文件
 9. 禁止绕过 es2abc/TypeScript 编译流水线；禁止直接编辑 `.abc`/`.o` 构建产物
+10. 禁止对已 `UvHandleClose` 的句柄执行 `us_async_send`；关闭句柄时必须同步清除守卫标记，异步发送必须走 `ConcurrentHelper::UvCheckAndAsyncSend`
+11. 禁止无锁遍历跨线程共享容器
 
 ### 4.2 Ask before（需确认后再修改）
 
@@ -64,6 +66,9 @@ TaskPool 是 ArkTS 并发任务调度模块：基于线程池的并行执行环�
 2. TaskGroup 取消语义为组内任务统一处理
 3. 依赖 timer 模块实现任务超时
 4. 对外错误统一为 BusinessError
+
+### 4.4 开发注意事项
+1. 成组 uv signal 的申请/关闭必须置于同一临界区。
 
 ## 5. 构建与验证
 

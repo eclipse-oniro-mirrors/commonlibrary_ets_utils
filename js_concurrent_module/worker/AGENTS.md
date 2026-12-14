@@ -42,6 +42,11 @@ Worker 模块实现 Web Worker 风格的 ArkTS 多线程能力：宿主与 worke
 7. 禁止在 terminate 后访问线程资源（use-after-free）
 8. 禁止为通过测试删除或跳过既有用例
 9. 禁止未经协调修改 `../common/helper/` 共享文件
+10. 禁止对已 `UvHandleClose` 的句柄执行 `us_async_send`；关闭句柄时必须同步清除守卫标记，异步发送必须走 `ConcurrentHelper::UvCheckAndAsyncSend`
+11. 禁止无锁遍历跨线程共享容器
+12. 成组 uv signal 的申请/关闭必须置于同一临界区
+13. 禁止在容器遍历中直接 remove 并 delete 元素
+14. 禁止在持有容器锁时执行会释放 napi 引用（可能重入）的析构
 
 ### 4.2 Ask before（需确认后再修改）
 
@@ -54,6 +59,12 @@ Worker 模块实现 Web Worker 风格的 ArkTS 多线程能力：宿主与 worke
 1. 宿主与 worker 线程只经消息端口通信
 2. 错误事件（onerror/onmessageerror/onallerrors）语义与 Web Worker 对齐
 3. 对外错误统一为 BusinessError
+
+### 4.4 开发注意事项
+1. 可被 JS 回调重入增删的监听器等对象必须以 shared_ptr 持有、按快照遍历并在每轮回调前重查存续。
+2. 容器删除必须先移出（splice/swap）待销毁对象，在锁外析构。
+3. worker 监听器增/删/清空/派发必须统一持有 liveStatusLock_；重入安全必须有对应的回归用例。
+4. 成组 uv signal 的申请/关闭必须置于同一临界区。
 
 ## 5. 构建与验证
 
