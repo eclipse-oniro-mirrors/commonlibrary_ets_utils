@@ -165,7 +165,7 @@ napi_value AsyncLockManager::Constructor(napi_env env, napi_callback_info cbinfo
     napi_value thisVar;
     NAPI_CALL(env, napi_get_cb_info(env, cbinfo, &argc, args.get(), &thisVar, nullptr));
 
-    AsyncLockIdentity *data;
+    auto data = std::make_unique<AsyncLockIdentity>();
     napi_value name;
     if (argc == 1) {
         napi_valuetype type;
@@ -181,25 +181,26 @@ napi_value AsyncLockManager::Constructor(napi_env env, napi_callback_info cbinfo
         Request(lockName);
         name = args[0];
 
-        data = new AsyncLockIdentity{false, 0, lockName};
+        *data = AsyncLockIdentity{false, 0, lockName};
     } else {
         uint32_t lockId = nextId++;
         std::ostringstream out;
         out << "anonymousLock" << lockId;
         std::string lockName = out.str();
+        *data = AsyncLockIdentity{true, lockId};
         Request(lockId);
-        NAPI_CALL(env, napi_create_string_utf8(env, lockName.c_str(), NAPI_AUTO_LENGTH, &name));
-
-        data = new AsyncLockIdentity{true, lockId};
+        napi_status createStatus = napi_create_string_utf8(env, lockName.c_str(), NAPI_AUTO_LENGTH, &name);
+        if (createStatus != napi_ok) { // LOCV_EXCL_BR_LINE
+            HILOG_ERROR("AsyncLock:: napi_create_string_utf8 failed.");
+            Destructor(env, data.release(), nullptr);
+            GET_AND_THROW_LAST_ERROR(env);
+            return nullptr;
+        }
     }
 
-    napi_property_descriptor properties[] = {
-        DECLARE_NAPI_PROPERTY("name", name),
-        DECLARE_NAPI_FUNCTION_WITH_DATA("lockAsync", LockAsync, thisVar),
-    };
-    NAPI_CALL(env, napi_define_properties(env, thisVar, sizeof(properties) / sizeof(properties[0]), properties));
-    NAPI_CALL(env, napi_wrap_sendable(env, thisVar, data, Destructor, nullptr));
-
+    if (!DefinePropertiesAndWrap(env, thisVar, name, data)) {
+        return nullptr;
+    }
     return thisVar;
 }
 
@@ -517,7 +518,14 @@ bool AsyncLockManager::GetLockOptions(napi_env env, napi_value val, LockOptions 
     if (isAvailable != nullptr) {
         options.isAvailable = NapiHelper::GetBooleanValue(env, isAvailable);
     }
+    napi_valuetype signalType = napi_undefined;
     if (signal != nullptr) {
+        napi_typeof(env, signal, &signalType);
+    }
+    // Only a real AbortSignal object needs a strong reference. Creating a reference for
+    // null/undefined signal values would leak it, because AbortIfNeeded() treats
+    // a null ref as "no signal".
+    if (signalType == napi_object) {
         napi_create_reference(env, signal, 1, &options.signal);
     }
     if (timeout != nullptr) {
@@ -530,5 +538,31 @@ tid_t AsyncLockManager::GetCurrentTid(napi_env env)
 {
     NativeEngine *engine = reinterpret_cast<NativeEngine *>(env);
     return engine->GetCurSysTid();
+}
+
+bool AsyncLockManager::DefinePropertiesAndWrap(napi_env env, napi_value thisVar, napi_value name,
+                                               std::unique_ptr<AsyncLockIdentity> &data)
+{
+    napi_property_descriptor properties[] = {
+        DECLARE_NAPI_PROPERTY("name", name),
+        DECLARE_NAPI_FUNCTION_WITH_DATA("lockAsync", LockAsync, thisVar),
+    };
+    napi_status defineStatus = napi_define_properties(env, thisVar, sizeof(properties) / sizeof(properties[0]),
+                                                      properties);
+    if (defineStatus != napi_ok) { // LOCV_EXCL_BR_LINE
+        HILOG_ERROR("AsyncLock:: napi_define_properties failed.");
+        Destructor(env, data.release(), nullptr);
+        GET_AND_THROW_LAST_ERROR(env);
+        return false;
+    }
+    napi_status wrapStatus = napi_wrap_sendable(env, thisVar, data.get(), Destructor, nullptr);
+    if (wrapStatus != napi_ok) { // LOCV_EXCL_BR_LINE
+        HILOG_ERROR("AsyncLock:: napi_wrap_sendable failed.");
+        Destructor(env, data.release(), nullptr);
+        GET_AND_THROW_LAST_ERROR(env);
+        return false;
+    }
+    data.release();
+    return true;
 }
 }  // namespace Commonlibrary::Concurrent::LocksModule

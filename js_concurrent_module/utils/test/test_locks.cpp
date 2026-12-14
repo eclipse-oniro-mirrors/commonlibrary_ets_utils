@@ -213,6 +213,15 @@ protected:
 private:
     napi_handle_scope scope_ {nullptr};
 };
+
+class NativeEngineTestHelper : public NativeEngine {
+public:
+    NativeEngineTestHelper() = delete;
+    static void MarkEngineDead(NativeEngine* engine)
+    {
+        static_cast<NativeEngineTestHelper*>(engine)->SetDead();
+    }
+};
 } // namespace Commonlibrary::Concurrent::LocksModule
 using Commonlibrary::Concurrent::LocksModule::LocksTest;
 
@@ -1104,4 +1113,118 @@ TEST_F(LocksTest, LifecycleCheckAndRemoveLockErasesAnonymousLock)
     registered->DecRefCount();
     AsyncLockManager::CheckAndRemoveLock(lookup, registered);
     EXPECT_EQ(RegisteredLockCount(env, asyncLockClass_), countBefore - 1);
+}
+
+TEST_F(LocksTest, LockAsyncWithDeadEngineReleasesRequestRefs)
+{
+    std::unique_ptr<AsyncLock> lock = std::make_unique<AsyncLock>(1);
+    bool isAliveBefore = false;
+    bool isAliveAfterMarkDead = true;
+    bool isResultNull = false;
+    bool isExceptionPending = false;
+    bool isCallbackCalled = false;
+    std::thread t([&lock, &isAliveBefore, &isAliveAfterMarkDead, &isResultNull, &isExceptionPending,
+                  &isCallbackCalled]() {
+        LocksTest::InitializeEngine();
+        napi_env env {GetEnv()};
+        NativeEngine* engine = reinterpret_cast<NativeEngine*>(env);
+        isAliveBefore = NativeEngine::IsAlive(engine);
+
+        napi_value callback = CreateFunction("deadenginerefs", ExclusiveLockSingleCb, &isCallbackCalled);
+        napi_ref callbackRef;
+        ASSERT_CHECK_CALL(napi_create_reference(env, callback, 1, &callbackRef));
+        napi_value signal;
+        ASSERT_CHECK_CALL(napi_create_object(env, &signal));
+        napi_ref signalRef;
+        ASSERT_CHECK_CALL(napi_create_reference(env, signal, 1, &signalRef));
+
+        NativeEngineTestHelper::MarkEngineDead(engine);
+        isAliveAfterMarkDead = NativeEngine::IsAlive(engine);
+
+        LockOptions options;
+        options.signal = signalRef;
+        napi_value result = lock->LockAsync(env, callbackRef, LOCK_MODE_EXCLUSIVE, options);
+        isResultNull = (result == nullptr);
+        bool isPending = false;
+        ASSERT_CHECK_CALL(napi_is_exception_pending(env, &isPending));
+        isExceptionPending = isPending;
+        napi_value exception;
+        ASSERT_CHECK_CALL(napi_get_and_clear_last_exception(env, &exception));
+
+        LocksTest::DestroyEngine();
+    });
+    t.join();
+    ASSERT_TRUE(isAliveBefore);
+    ASSERT_FALSE(isAliveAfterMarkDead);
+    ASSERT_TRUE(isResultNull);
+    ASSERT_TRUE(isExceptionPending);
+    ASSERT_FALSE(isCallbackCalled);
+}
+
+TEST_F(LocksTest, IsAvailableRejectReleasesRequestRefsWithSignal)
+{
+    napi_env env = GetEnv();
+    std::unique_ptr<AsyncLock> lock = std::make_unique<AsyncLock>(1);
+    bool isFirstCalled = false;
+    napi_value firstCallback = CreateFunction("isavailablefirst", ExclusiveLockSingleCb, &isFirstCalled);
+    napi_ref firstRef;
+    ASSERT_CHECK_CALL(napi_create_reference(env, firstCallback, 1, &firstRef));
+    LockOptions heldOptions;
+    napi_value heldResult = lock->LockAsync(env, firstRef, LOCK_MODE_EXCLUSIVE, heldOptions);
+    bool isHeldPromise = false;
+    ASSERT_CHECK_CALL(napi_is_promise(env, heldResult, &isHeldPromise));
+    ASSERT_TRUE(isHeldPromise);
+
+    bool isSecondCalled = false;
+    napi_value secondCallback = CreateFunction("isavailablesecond", ExclusiveLockSingleCb, &isSecondCalled);
+    napi_ref secondRef;
+    ASSERT_CHECK_CALL(napi_create_reference(env, secondCallback, 1, &secondRef));
+    napi_value signal;
+    ASSERT_CHECK_CALL(napi_create_object(env, &signal));
+    napi_ref signalRef;
+    ASSERT_CHECK_CALL(napi_create_reference(env, signal, 1, &signalRef));
+
+    LockOptions options;
+    options.isAvailable = true;
+    options.signal = signalRef;
+    napi_value result = lock->LockAsync(env, secondRef, LOCK_MODE_EXCLUSIVE, options);
+    bool isPromise = false;
+    ASSERT_CHECK_CALL(napi_is_promise(env, result, &isPromise));
+    ASSERT_TRUE(isPromise);
+
+    for (int i = 0; i < 50 && !isFirstCalled; i++) { // 50: bounded retries
+        Loop(LOOP_ONCE);
+    }
+    ASSERT_TRUE(isFirstCalled);
+    ASSERT_FALSE(isSecondCalled);
+}
+
+TEST_F(LocksTest, LockAsyncOptionsSignalObject)
+{
+    napi_env env = GetEnv();
+    bool isCallbackCalled = false;
+    napi_value lockName;
+    ASSERT_CHECK_CALL(napi_create_string_utf8(env, "signalObjectLock", NAPI_AUTO_LENGTH, &lockName));
+    napi_value requestArgs[1] {lockName};
+    napi_value lock;
+    ASSERT_CHECK_CALL(napi_call_function(env, undefined_, asyncLockRequest_, 1, requestArgs, &lock));
+    napi_value lockAsync;
+    ASSERT_CHECK_CALL(napi_get_named_property(env, lock, "lockAsync", &lockAsync));
+    napi_value callback = CreateFunction("lockasyncsignalobject", ExclusiveLockSingleCb, &isCallbackCalled);
+    napi_value options;
+    ASSERT_CHECK_CALL(napi_new_instance(env, asyncLockOptions_, 0, nullptr, &options));
+    napi_value signal;
+    ASSERT_CHECK_CALL(napi_create_object(env, &signal));
+    napi_value falseValue;
+    ASSERT_CHECK_CALL(napi_get_boolean(env, false, &falseValue));
+    ASSERT_CHECK_CALL(napi_set_named_property(env, signal, "aborted", falseValue));
+    ASSERT_CHECK_CALL(napi_set_named_property(env, options, "signal", signal));
+    size_t argc {3};
+    napi_value args[3] {callback, exclusiveMode_, options};
+    napi_value result;
+    ASSERT_CHECK_CALL(napi_call_function(env, lock, lockAsync, argc, args, &result));
+    for (int i = 0; i < 50 && !isCallbackCalled; i++) { // 50: bounded retries
+        Loop(LOOP_ONCE);
+    }
+    ASSERT_TRUE(isCallbackCalled);
 }

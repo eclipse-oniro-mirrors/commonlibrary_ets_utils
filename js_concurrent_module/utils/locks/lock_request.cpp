@@ -86,6 +86,7 @@ void LockRequest::CallCallbackAsync()
 {
     if (!NativeEngine::IsAlive(engine_) || engineId_ != engine_->GetId()) {
         HILOG_ERROR("Callback is called after env cleaned up");
+        CloseTimer();
         lock_->CleanUpLockRequestOnCompletion(this);
         return;
     }
@@ -290,6 +291,10 @@ void LockRequest::Release()
     CloseTimer();
     NAPI_CALL_RETURN_VOID(env_, napi_delete_reference(env_, callback_));
     callback_ = nullptr;
+    if (options_.signal != nullptr) {
+        NAPI_CALL_RETURN_VOID(env_, napi_delete_reference(env_, options_.signal));
+        options_.signal = nullptr;
+    }
     NAPI_CALL_RETURN_VOID(env_, napi_delete_async_work(env_, work_));
     work_ = nullptr;
 }

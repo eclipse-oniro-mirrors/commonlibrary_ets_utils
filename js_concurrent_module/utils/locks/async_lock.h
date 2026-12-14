@@ -57,6 +57,10 @@ public:
     uint32_t DecRefCount();
     bool IsReadyForDeletion();
 
+    // Release the callback and signal references owned by a request that was
+    // never queued (early reject / invalid env path in LockAsync).
+    void ReleaseRequestRefs(napi_env env, napi_ref cb, const LockOptions &options);
+
     // Must be called while holding asyncLockMutex_ (or before the instance
     // can be deleted, i.e. while lockMutex holders cannot free it).
     AsyncLockIdentity GetIdentity() const
