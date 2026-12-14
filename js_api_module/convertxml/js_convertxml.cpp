@@ -90,6 +90,9 @@ namespace OHOS::Xml {
             }
         }
         strXmltrim = strXmltrim.substr(i);
+        if (strXmltrim.empty()) {
+            return "";
+        }
         strlen = strXmltrim.size();
         for (i = strlen - 1; i != 0; i--) {
             if (strXmltrim[i] == ' ') {
