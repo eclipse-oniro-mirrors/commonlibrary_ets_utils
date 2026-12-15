@@ -9716,6 +9716,105 @@ HWTEST_F(NativeEngineTest, TaskpoolTest434, testing::ext::TestSize.Level0)
     delete task;
 }
 
+HWTEST_F(NativeEngineTest, TaskpoolTest435, testing::ext::TestSize.Level0)
+{
+    ASSERT_TRUE(NativeEngineTest::IsShutdownFlagTransition());
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest436, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    ASSERT_TRUE(NativeEngineTest::ReleaseWorkerHandlesUnderShutdown(env));
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest437, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    ASSERT_TRUE(NativeEngineTest::ExecuteInThreadEarlyExitUnderShutdown(env));
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest439, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    ASSERT_TRUE(NativeEngineTest::TaskManagerDestructorSignalsWorkers(env));
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_EQ(exception, nullptr);
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest440, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    ASSERT_TRUE(NativeEngineTest::ReleaseWorkerHandlesNotFreeSkipsRemove(env));
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_EQ(exception, nullptr);
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest441, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    ASSERT_TRUE(NativeEngineTest::ExecuteInThreadPrepareFailNotifiesCreateFailed(env));
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_EQ(exception, nullptr);
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest442, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    ASSERT_TRUE(NativeEngineTest::NotifyWorkerAddedRefusedAfterShutdown(env));
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_EQ(exception, nullptr);
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest443, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    ASSERT_TRUE(NativeEngineTest::EarlyReleaseRequestSkipsRunLoop(env));
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_EQ(exception, nullptr);
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest444, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    ASSERT_TRUE(NativeEngineTest::EarlyReleaseSignalOrdersHandoff(env));
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_EQ(exception, nullptr);
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest445, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    ASSERT_TRUE(NativeEngineTest::ConcurrentReleaseHandshakeTerminates(env));
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_EQ(exception, nullptr);
+}
+
+HWTEST_F(NativeEngineTest, TaskpoolTest446, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    ASSERT_TRUE(NativeEngineTest::ConcurrentCloseAndSignalIsSerialized(env));
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_EQ(exception, nullptr);
+}
+
 /**
  * @tc.name: TaskpoolTest448
  * @tc.desc: A canceled task fails the immediate WAITING transition: the reject

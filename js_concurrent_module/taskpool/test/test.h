@@ -132,6 +132,17 @@ public:
     static bool GetSerializeResultReleasesFuncOnArgsFail(napi_env env);
     static bool TaskManagerDestructorTeardownBranches();
     static bool TryTriggerExpandStoppingAndStopLoopBody();
+    static bool IsShutdownFlagTransition();
+    static bool ReleaseWorkerHandlesUnderShutdown(napi_env env);
+    static bool ExecuteInThreadEarlyExitUnderShutdown(napi_env env);
+    static bool TaskManagerDestructorSignalsWorkers(napi_env env);
+    static bool NotifyWorkerAddedRefusedAfterShutdown(napi_env env);
+    static bool EarlyReleaseRequestSkipsRunLoop(napi_env env);
+    static bool EarlyReleaseSignalOrdersHandoff(napi_env env);
+    static bool ConcurrentReleaseHandshakeTerminates(napi_env env);
+    static bool ConcurrentCloseAndSignalIsSerialized(napi_env env);
+    static bool ReleaseWorkerHandlesNotFreeSkipsRemove(napi_env env);
+    static bool ExecuteInThreadPrepareFailNotifiesCreateFailed(napi_env env);
 
     class ExceptionScope {
     public:

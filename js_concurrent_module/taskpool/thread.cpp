@@ -46,18 +46,44 @@ bool Thread::Start()
         };
         ffrt::submit(task, {}, {}, task_attr);
 #endif
-        return 0;
+        // FFRT submit does not report scheduling failures, treat it as started.
+        return true;
     } else {
-        int ret = uv_thread_create(&tid_, [](void* arg) {
+        // The worker thread deletes itself at the end of ExecuteInThread, nobody can join it:
+        // detach it here so the non-FFRT path does not leak joinable thread resources. Keep the
+        // thread id local: writing back into this->tid_ would race with the thread deleting
+        // the Thread object before uv_thread_create returns.
+        uv_thread_t tid = 0;
+        int ret = uv_thread_create(&tid, [](void* arg) {
+            Thread* thread = reinterpret_cast<Thread*>(arg);
+            // Detach through the virtual wrapper before Run() is entered: the
+            // base performs the real single detach, subclasses only observe it.
+            thread->DetachSelf();
 #if defined IOS_PLATFORM || defined MAC_PLATFORM
             pthread_setname_np("OS_TaskWorker");
 #else
             pthread_setname_np(pthread_self(), "OS_TaskWorker");
 #endif
-            Thread* thread = reinterpret_cast<Thread*>(arg);
             thread->Run();
         }, this);
-        return ret != 0;
+#ifdef WINDOWS_PLATFORM
+        if (ret == 0) {
+            // On Windows uv_thread_t wraps a _beginthreadex handle that nobody joins;
+            // closing it here pairs the creation while the thread itself keeps running.
+            uv_thread_detach(&tid);
+        }
+#endif
+        // Returns true when the thread was successfully started.
+        return ret == 0;
     }
+}
+
+int Thread::DetachSelf()
+{
+#ifndef WINDOWS_PLATFORM
+    return pthread_detach(pthread_self());
+#else
+    return 0; // on Windows the creator closes the handle via uv_thread_detach in Start
+#endif
 }
 }  // namespace Commonlibrary::Concurrent::TaskPoolModule

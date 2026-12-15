@@ -15,7 +15,10 @@
 
 #include "test.h"
 
+#include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <memory>
 #include <thread>
 
 #include "async_runner.h"
@@ -1414,9 +1417,106 @@ bool NativeEngineTest::ExecuteInThreadRuntimeCreateFail(napi_env env)
     Worker* worker = new Worker(env);
     worker->hostEnv_ = nullptr;
     TaskManager& taskManager = TaskManager::GetInstance();
-    taskManager.workers_.insert(worker);
+    // Register through NotifyWorkerAdded so the NotifyWorkerExited in the
+    // ExecuteInThread early-exit path stays balanced.
+    if (!taskManager.NotifyWorkerAdded(worker)) {
+        // Refused (e.g. shutdown left over from another test): the early-exit
+        // path never runs, so release the worker still owned by this helper and
+        // fail the case instead of passing on the empty registry.
+        delete worker;
+        return false;
+    }
     Worker::ExecuteInThread(worker);
     return taskManager.workers_.count(worker) == 0;
+}
+
+bool NativeEngineTest::IsShutdownFlagTransition()
+{
+    TaskManager& taskManager = TaskManager::GetInstance();
+    if (taskManager.isShutdown_.load(std::memory_order_acquire)) {
+        return false; // the flag must start as false
+    }
+    if (TaskManager::IsShutdown()) {
+        return false;
+    }
+    taskManager.isShutdown_.store(true, std::memory_order_release);
+    bool observedTrue = TaskManager::IsShutdown();
+    taskManager.isShutdown_.store(false, std::memory_order_release);
+    return observedTrue && !TaskManager::IsShutdown();
+}
+
+bool NativeEngineTest::ReleaseWorkerHandlesUnderShutdown(napi_env env)
+{
+    ExceptionScope scope(env);
+    Worker* worker = new Worker(env);
+    napi_env workerEnv = nullptr;
+    napi_create_runtime(env, &workerEnv);
+    worker->workerEnv_ = workerEnv;
+    uv_loop_t* loop = worker->GetWorkerLoop();
+    ConcurrentHelper::UvHandleInit(loop, worker->performTaskSignal_, NativeEngineTest::foo, worker);
+    ConcurrentHelper::UvHandleInit(loop, worker->debuggerOnPostTaskSignal_, NativeEngineTest::foo, worker);
+    ConcurrentHelper::UvHandleInit(loop, worker->clearWorkerSignal_, NativeEngineTest::foo, worker);
+    TaskManager& taskManager = TaskManager::GetInstance();
+    {
+        std::lock_guard<std::recursive_mutex> lock(taskManager.workersMutex_);
+        taskManager.workers_.insert(worker);
+    }
+    taskManager.isShutdown_.store(true, std::memory_order_release);
+    uv_async_t* req = new uv_async_t;
+    req->data = worker;
+    Worker::ReleaseWorkerHandles(req);
+    // Shutdown branch must skip RemoveWorker: the worker stays in the table, and
+    // only the worker-local teardown (CloseHandles / uv_stop) runs.
+    bool skippedRemove = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(taskManager.workersMutex_);
+        skippedRemove = taskManager.workers_.count(worker) == 1;
+        taskManager.workers_.erase(worker);
+    }
+    taskManager.isShutdown_.store(false, std::memory_order_release);
+    // CloseHandles posted uv close callbacks: drain them on the worker loop (the
+    // first run only clears the stop flag left by uv_stop), then destroy the runtime
+    // this test created: the Worker destructor does not own workerEnv_.
+    uv_run(loop, UV_RUN_NOWAIT);
+    uv_run(loop, UV_RUN_NOWAIT);
+    napi_destroy_runtime(worker->workerEnv_);
+    worker->workerEnv_ = nullptr;
+    delete req;
+    delete worker;
+    // Observe the pending exception before the local ExceptionScope clears it.
+    bool pending = true;
+    if (napi_is_exception_pending(env, &pending) != napi_ok) {
+        pending = true;
+    }
+    return skippedRemove && !pending;
+}
+
+bool NativeEngineTest::ExecuteInThreadEarlyExitUnderShutdown(napi_env env)
+{
+    ExceptionScope scope(env);
+    Worker* worker = new Worker(env);
+    worker->hostEnv_ = nullptr; // napi_create_runtime fails -> ExecuteInThread early-exit branch
+    TaskManager& taskManager = TaskManager::GetInstance();
+    // Register through NotifyWorkerAdded so the NotifyWorkerExited in the
+    // ExecuteInThread early-exit path stays balanced.
+    if (!taskManager.NotifyWorkerAdded(worker)) {
+        return false;
+    }
+    uint32_t expandingBefore = taskManager.expandingCount_.load();
+    taskManager.isShutdown_.store(true, std::memory_order_release);
+    Worker::ExecuteInThread(worker); // synchronous: early-exit deletes the worker itself
+    // Even under shutdown the early-exit must deregister itself: a pointer the
+    // thread is about to delete must never stay in workers_ for the manager
+    // destructor to iterate. NotifyWorkerCreateFailed stays shutdown-guarded.
+    bool deregistered = taskManager.workers_.count(worker) == 0;
+    taskManager.isShutdown_.store(false, std::memory_order_release);
+    bool expandingUnchanged = taskManager.expandingCount_.load() == expandingBefore;
+    // Observe the pending exception before the local ExceptionScope clears it.
+    bool pending = true;
+    if (napi_is_exception_pending(env, &pending) != napi_ok) {
+        pending = true;
+    }
+    return deregistered && expandingUnchanged && !pending;
 }
 
 bool NativeEngineTest::StopTaskManagerLoop()
@@ -1437,6 +1537,13 @@ bool NativeEngineTest::StopTaskManagerLoop()
     uv_async_send(taskManager.dispatchHandle_);
     for (int i = 0; i < maxRetry; i++) {
         if (taskManager.loop_ == nullptr) {
+            // The manager thread deleted the loop: forget its handles, otherwise a
+            // later TryTriggerExpand would uv_async_send a handle on the dead loop.
+            taskManager.isHandleInited_ = false;
+            taskManager.dispatchHandle_ = nullptr;
+            taskManager.stopHandle_ = nullptr;
+            taskManager.balanceTimer_ = nullptr;
+            taskManager.expandTimer_ = nullptr;
             return true;
         }
         std::this_thread::sleep_for(retryInterval);
@@ -1538,6 +1645,7 @@ bool NativeEngineTest::GetSerializeResultReleasesFuncOnArgsFail(napi_env env)
 
 bool NativeEngineTest::TaskManagerDestructorTeardownBranches()
 {
+    bool wasShutdown = TaskManager::IsShutdown();
     // A never-started manager: the destructor tears the null loop state down from
     // the current thread (TimerStop/UvHandleClose null branches).
     TaskManager* fresh = new TaskManager();
@@ -1546,7 +1654,9 @@ bool NativeEngineTest::TaskManagerDestructorTeardownBranches()
     TaskManager* joined = new TaskManager();
     joined->workerManagerThread_ = std::thread([]() {});
     delete joined;
-    return true;
+    TaskManager::GetInstance().isShutdown_.store(wasShutdown, std::memory_order_release);
+    // The local destructors must leave the singleton gate as this case found it.
+    return TaskManager::IsShutdown() == wasShutdown;
 }
 
 bool NativeEngineTest::TryTriggerExpandStoppingAndStopLoopBody()
@@ -1558,5 +1668,259 @@ bool NativeEngineTest::TryTriggerExpandStoppingAndStopLoopBody()
     // The stop callback body runs on the singleton with its current state.
     TaskManager::StopTaskManagerLoop(nullptr);
     return !taskManager.isHandleInited_.load();
+}
+
+bool NativeEngineTest::TaskManagerDestructorSignalsWorkers(napi_env env)
+{
+    Worker* worker = new Worker(env);
+    TaskManager* manager = new TaskManager();
+    {
+        std::lock_guard<std::recursive_mutex> lock(manager->workersMutex_);
+        manager->workers_.insert(worker);
+        manager->workers_.insert(nullptr);
+    }
+    delete manager;
+    TaskManager::GetInstance().isShutdown_.store(false, std::memory_order_release);
+    delete worker;
+    return !TaskManager::IsShutdown();
+}
+
+bool NativeEngineTest::ReleaseWorkerHandlesNotFreeSkipsRemove(napi_env env)
+{
+    ExceptionScope scope(env);
+    ClearTaskQueue();
+    Worker* worker = new Worker(env);
+    napi_env workerEnv = nullptr;
+    napi_create_runtime(env, &workerEnv);
+    worker->workerEnv_ = workerEnv;
+    worker->runningCount_ = 1;
+    TaskManager& taskManager = TaskManager::GetInstance();
+    taskManager.suspend_ = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(taskManager.workersMutex_);
+        taskManager.workers_.insert(worker);
+    }
+    uv_async_t* req = new uv_async_t;
+    req->data = worker;
+    Worker::ReleaseWorkerHandles(req);
+    bool skippedRemove = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(taskManager.workersMutex_);
+        skippedRemove = taskManager.workers_.count(worker) == 1;
+        taskManager.workers_.erase(worker);
+        taskManager.idleWorkers_.erase(worker);
+        taskManager.timeoutWorkers_.erase(worker);
+    }
+    delete req;
+    // Destroy the runtime this test created: the Worker destructor does not own
+    // workerEnv_ (no handles were initialized, so there is nothing to drain).
+    napi_destroy_runtime(worker->workerEnv_);
+    worker->workerEnv_ = nullptr;
+    delete worker;
+    return skippedRemove;
+}
+
+bool NativeEngineTest::ExecuteInThreadPrepareFailNotifiesCreateFailed(napi_env env)
+{
+    ExceptionScope scope(env);
+    auto hostEngine = reinterpret_cast<NativeEngine*>(env);
+    hostEngine->SetInitWorkerFunc(nullptr);
+    Worker* worker = new Worker(env);
+    TaskManager& taskManager = TaskManager::GetInstance();
+    // Register through NotifyWorkerAdded so the NotifyWorkerExited in the
+    // ExecuteInThread tail stays balanced.
+    if (!taskManager.NotifyWorkerAdded(worker)) {
+        // Refused (e.g. shutdown left over from another test): restore this
+        // helper's own engine setting, release the worker that was never
+        // handed to the thread, and fail without the completion path.
+        hostEngine->SetInitWorkerFunc([](NativeEngine* engine) {}); // LOCV_EXCL_BR_LINE
+        delete worker;
+        return false;
+    }
+    uint32_t expandingBefore = taskManager.expandingCount_.load();
+    Worker::ExecuteInThread(worker);
+    bool removed = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(taskManager.workersMutex_);
+        removed = taskManager.workers_.count(worker) == 0;
+        taskManager.idleWorkers_.erase(worker);
+        taskManager.timeoutWorkers_.erase(worker);
+    }
+    hostEngine->SetInitWorkerFunc([](NativeEngine* engine) {}); // LOCV_EXCL_BR_LINE
+    return removed && (expandingBefore - taskManager.expandingCount_.load() == 1);
+}
+
+bool NativeEngineTest::NotifyWorkerAddedRefusedAfterShutdown(napi_env env)
+{
+    TaskManager& taskManager = TaskManager::GetInstance();
+    uint32_t liveBefore = taskManager.liveWorkers_;
+    Worker* worker = new Worker(env);
+    taskManager.isShutdown_.store(true, std::memory_order_release);
+    bool accepted = taskManager.NotifyWorkerAdded(worker);
+    taskManager.isShutdown_.store(false, std::memory_order_release);
+    // After shutdown the admission must refuse without counting or registering.
+    bool refused = !accepted && taskManager.workers_.count(worker) == 0 &&
+        taskManager.liveWorkers_ == liveBefore;
+    delete worker;
+    return refused;
+}
+
+bool NativeEngineTest::EarlyReleaseRequestSkipsRunLoop(napi_env env)
+{
+    ExceptionScope scope(env);
+    TaskManager& taskManager = TaskManager::GetInstance();
+    uint32_t liveBefore = taskManager.liveWorkers_;
+    Worker* worker = new Worker(env);
+    if (!taskManager.NotifyWorkerAdded(worker)) {
+        delete worker;
+        return false;
+    }
+    // Release request while the handle is not initialized yet: must be kept
+    // pending instead of dropped.
+    worker->PostReleaseSignal();
+    bool requested = worker->releaseRequested_.load(std::memory_order_acquire);
+    // Consumes the request before RunLoop, exits, deregisters and self-releases.
+    Worker::ExecuteInThread(worker);
+    bool removed = taskManager.workers_.count(worker) == 0;
+    bool balanced = taskManager.liveWorkers_ == liveBefore;
+    // Observe the pending exception before the local ExceptionScope clears it.
+    bool pending = true;
+    if (napi_is_exception_pending(env, &pending) != napi_ok) {
+        pending = true;
+    }
+    return requested && removed && balanced && !pending;
+}
+
+bool NativeEngineTest::EarlyReleaseSignalOrdersHandoff(napi_env env)
+{
+    ExceptionScope scope(env);
+    Worker* worker = new Worker(env);
+    napi_env workerEnv = nullptr;
+    napi_create_runtime(env, &workerEnv);
+    worker->workerEnv_ = workerEnv;
+    uv_loop_t* loop = worker->GetWorkerLoop();
+    ConcurrentHelper::UvHandleInit(loop, worker->clearWorkerSignal_, NativeEngineTest::foo, worker);
+    // Worker side finished the handle init and published readiness.
+    worker->handleReady_.store(true, std::memory_order_release);
+    // Manager scan at this moment (after init, before the worker consumed the
+    // request): even with a ready handle the request must still be recorded, the
+    // store precedes the readiness check in PostReleaseSignal.
+    worker->PostReleaseSignal();
+    bool requestKeptWhenReady = worker->releaseRequested_.load(std::memory_order_acquire);
+    // Handle not ready yet: the request is kept pending, nothing is sent.
+    worker->releaseRequested_.store(false, std::memory_order_release);
+    worker->handleReady_.store(false, std::memory_order_release);
+    worker->PostReleaseSignal();
+    bool requestKeptWhenPending = worker->releaseRequested_.load(std::memory_order_acquire);
+    ConcurrentHelper::UvHandleClose(worker->clearWorkerSignal_);
+    uv_run(loop, UV_RUN_NOWAIT);
+    uv_run(loop, UV_RUN_NOWAIT);
+    napi_destroy_runtime(worker->workerEnv_);
+    worker->workerEnv_ = nullptr;
+    delete worker;
+    bool pending = true;
+    if (napi_is_exception_pending(env, &pending) != napi_ok) {
+        pending = true;
+    }
+    return requestKeptWhenReady && requestKeptWhenPending && !pending;
+}
+
+static std::atomic<uint32_t> g_handshakeDeliveryCount = 0;
+static void CountingSignalCb(const uv_async_t* req)
+{
+    (void)req;
+    g_handshakeDeliveryCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool NativeEngineTest::ConcurrentReleaseHandshakeTerminates(napi_env env)
+{
+    ExceptionScope scope(env);
+    Worker* worker = new Worker(env);
+    napi_env workerEnv = nullptr;
+    napi_create_runtime(env, &workerEnv);
+    worker->workerEnv_ = workerEnv;
+    uv_loop_t* loop = worker->GetWorkerLoop();
+    ConcurrentHelper::UvHandleInit(loop, worker->clearWorkerSignal_, CountingSignalCb, worker);
+    auto closeAndFree = [worker, workerEnv, loop]() { // lambda keeps friend access
+        ConcurrentHelper::UvHandleClose(worker->clearWorkerSignal_);
+        uv_run(loop, UV_RUN_NOWAIT);
+        uv_run(loop, UV_RUN_NOWAIT);
+        napi_destroy_runtime(workerEnv);
+        worker->workerEnv_ = nullptr;
+        delete worker;
+    };
+    uint32_t iterations = 100; // 100: bounded concurrent rounds
+    for (uint32_t i = 0; i < iterations; i++) {
+        worker->releaseRequested_.store(false, std::memory_order_relaxed);
+        worker->handleReady_.store(false, std::memory_order_relaxed);
+        uint32_t deliveredBefore = g_handshakeDeliveryCount.load(std::memory_order_relaxed);
+        bool sawRequest = false;
+        std::thread sender([&worker]() { worker->PostReleaseSignal(); });
+        std::thread starter([&worker, &sawRequest]() {
+            // The concurrent early-exit decision of the worker side.
+            sawRequest = worker->PublishReadyAndCheckRequest();
+        });
+        sender.join();
+        starter.join();
+        uv_run(loop, UV_RUN_NOWAIT); // deliver a pending send, if any
+        bool delivered = g_handshakeDeliveryCount.load(std::memory_order_relaxed) > deliveredBefore;
+        if (!sawRequest && !delivered) {
+            closeAndFree();
+            return false; // both sides read stale values: handoff lost
+        }
+    }
+    closeAndFree();
+    return true;
+}
+
+bool NativeEngineTest::ConcurrentCloseAndSignalIsSerialized(napi_env env)
+{
+    ExceptionScope scope(env);
+    Worker* worker = new Worker(env);
+    napi_env workerEnv = nullptr;
+    napi_create_runtime(env, &workerEnv);
+    worker->workerEnv_ = workerEnv;
+    uv_loop_t* loop = worker->GetWorkerLoop();
+    ConcurrentHelper::UvHandleInit(loop, worker->clearWorkerSignal_, CountingSignalCb, worker);
+    // Publish readiness so the sender's branch is live: without it PostReleaseSignal
+    // short-circuits on handleReady_ and never checks the handle.
+    worker->handleReady_.store(true, std::memory_order_relaxed);
+    uint32_t sent = g_handshakeDeliveryCount.load(std::memory_order_relaxed);
+    worker->PostReleaseSignal(); // order A: a live ready handle must be sent to
+    uv_run(loop, UV_RUN_NOWAIT);
+    uint32_t closed = g_handshakeDeliveryCount.load(std::memory_order_relaxed);
+    worker->CloseHandles();
+    worker->PostReleaseSignal(); // order B: a closed handle must be skipped
+    uv_run(loop, UV_RUN_NOWAIT);
+    bool bothOrders = closed > sent && g_handshakeDeliveryCount.load(std::memory_order_relaxed) == closed;
+    uint32_t iterations = 100; // 100: bounded concurrent rounds
+    std::thread sender([&worker, iterations]() {
+        for (uint32_t i = 0; i < iterations; i++) {
+            worker->PostReleaseSignal(); // readiness stays published: the send is live
+        }
+    });
+    std::thread closer([&worker, &loop, iterations]() {
+        for (uint32_t i = 0; i < iterations; i++) {
+            // Re-init writes the raw pointer before uv_async_init: keep it in the lock.
+            {
+                std::lock_guard<std::mutex> lock(worker->releaseSignalMutex_);
+                ConcurrentHelper::UvHandleInit(loop, worker->clearWorkerSignal_, CountingSignalCb, worker);
+            }
+            worker->CloseHandles(); // concurrent close vs the sender's send
+        }
+    });
+    sender.join();
+    closer.join();
+    for (int i = 0; i < 5; i++) { // 5: drain the accumulated close callbacks
+        uv_run(loop, UV_RUN_NOWAIT);
+    }
+    napi_destroy_runtime(worker->workerEnv_);
+    worker->workerEnv_ = nullptr;
+    delete worker;
+    bool pending = true;
+    if (napi_is_exception_pending(env, &pending) != napi_ok) {
+        pending = true;
+    }
+    return bothOrders && !pending;
 }
 } // namespace Commonlibrary::Concurrent::TaskPoolModule

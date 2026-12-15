@@ -16,8 +16,9 @@
 #ifndef JS_CONCURRENT_MODULE_TASKPOOL_TASK_MANAGER_H
 #define JS_CONCURRENT_MODULE_TASKPOOL_TASK_MANAGER_H
 
-#include <atomic>
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -62,6 +63,8 @@ class TaskManager {
 public:
     static TaskManager& GetInstance();
 
+    static bool IsShutdown();
+
     void StoreTask(Task* task);
     bool RemoveTask(uint32_t taskId);
     void RemoveRunningTask(uint32_t taskId);
@@ -76,10 +79,12 @@ public:
 
     // for worker state
     void NotifyWorkerIdle(Worker* worker);
+    void NotifyWorkerExpanding();
     void NotifyWorkerCreated(Worker* worker);
     void NotifyWorkerCreateFailed();
     void NotifyWorkerRunning(Worker* worker);
-    void NotifyWorkerAdded(Worker* worker);
+    bool NotifyWorkerAdded(Worker* worker);
+    void NotifyWorkerExited();
     void RemoveWorker(Worker* worker);
     void RestoreWorker(Worker* worker);
 
@@ -238,6 +243,7 @@ private:
     void IncreaseTaskIdSalt();
     void TimerStop(uv_timer_t*& timer, const char* errMessage);
     void TimerInit(uv_timer_t*& timer, bool startFlag, uv_timer_cb cb, uint64_t repeat);
+    void WaitForWorkersExit();
     bool IsNeedPrint(uint64_t nowTime, uint64_t startTime, uint32_t printCount, uint64_t& diffTime);
     void PushRunningTaskLog();
 
@@ -289,6 +295,10 @@ private:
     std::atomic<bool> suspend_ = false;
     std::atomic<uint32_t> retryCount_ = 0;
     std::atomic<uint32_t> expandingCount_ = 0;
+    // the destructor waits on it before tearing manager state down.
+    uint32_t liveWorkers_ = 0;
+    std::mutex workerExitMutex_;
+    std::condition_variable workerExitCv_;
     std::atomic<uint32_t> nonIdleTaskNum_ = 0;
     std::atomic<uint32_t> totalTaskNum_ = 0;
     std::atomic<uint32_t> totalExecCount_ = 0;
@@ -324,6 +334,7 @@ private:
     std::atomic<uint32_t> taskIdSalt_ = 1;
     std::atomic<uint64_t> backgroundShrinkTime_ {0};
     std::atomic<bool> skipNextWorkerLog_ = false;
+    static std::atomic<bool> isShutdown_;
 
     friend class TaskGroupManager;
     friend class NativeEngineTest;

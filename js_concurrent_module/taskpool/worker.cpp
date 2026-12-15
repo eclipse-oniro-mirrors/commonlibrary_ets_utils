@@ -70,10 +70,19 @@ Worker* Worker::WorkerConstructor(napi_env env)
 {
     HITRACE_HELPER_METER_NAME("TaskWorkerConstructor: [Add Thread]");
     Worker* worker = new Worker(env);
-    // Store the worker before starting its thread: when the thread fails to start it removes
-    // and deletes itself, and storing after the spawn could re-insert the dangling pointer.
-    TaskManager::GetInstance().NotifyWorkerAdded(worker);
-    worker->StartExecuteInThread();
+    // Store the worker before starting its thread: when the thread fails to start,
+    // StartExecuteInThread rolls the registration back and deletes the object, so
+    // storing after the spawn could re-insert a dangling pointer.
+    if (!TaskManager::GetInstance().NotifyWorkerAdded(worker)) {
+        // Shutdown was already published: a registration now would slip past the
+        // manager destructor's wait and outlive its teardown.
+        delete worker;
+        return nullptr;
+    }
+    TaskManager::GetInstance().NotifyWorkerExpanding();
+    if (!worker->StartExecuteInThread()) {
+        return nullptr;
+    }
     return worker;
 }
 
@@ -84,7 +93,13 @@ void Worker::CloseHandles()
 #if !defined(WINDOWS_PLATFORM) && !defined(MAC_PLATFORM)
     ConcurrentHelper::UvHandleClose(debuggerOnPostTaskSignal_);
 #endif
-    ConcurrentHelper::UvHandleClose(clearWorkerSignal_);
+    {
+        // Serialized against PostReleaseSignal's IsUvActive check + send: a
+        // concurrent sender either sees the closing/null handle and skips, or
+        // runs strictly before this close with a valid handle.
+        std::lock_guard<std::mutex> lock(releaseSignalMutex_);
+        ConcurrentHelper::UvHandleClose(clearWorkerSignal_);
+    }
     ConcurrentHelper::UvHandleClose(triggerGCCheckSignal_);
 }
 
@@ -92,13 +107,17 @@ void Worker::ReleaseWorkerHandles(const uv_async_t* req)
 {
     auto worker = static_cast<Worker*>(req->data);
     HILOG_DEBUG("taskpool:: enter the worker loop and try to release thread: %{public}d", worker->tid_);
-    if (!worker->CheckFreeConditions()) {
-        return;
+    // During shutdown the TaskManager may already be destructing: skip every access to it
+    // and only tear down this worker, so the loop exits and ExecuteInThread self-releases.
+    if (!TaskManager::IsShutdown()) {
+        if (!worker->CheckFreeConditions()) {
+            return;
+        }
+        TaskManager::GetInstance().RemoveWorker(worker);
+        HITRACE_HELPER_METER_NAME("ReleaseWorkerHandles: [Release Thread]");
+        HILOG_INFO("taskpool:: release N:%{public}u", TaskManager::GetInstance().GetThreadNum());
     }
 
-    TaskManager::GetInstance().RemoveWorker(worker);
-    HITRACE_HELPER_METER_NAME("ReleaseWorkerHandles: [Release Thread]");
-    HILOG_INFO("taskpool:: release N:%{public}u", TaskManager::GetInstance().GetThreadNum());
     // when there is no active handle, worker loop will stop automatically.
     worker->CloseHandles();
 
@@ -136,16 +155,29 @@ bool Worker::CheckFreeConditions()
     return false;
 }
 
-void Worker::StartExecuteInThread()
+bool Worker::StartExecuteInThread()
 {
     if (!runner_) {
         runner_ = std::make_unique<TaskRunner>(TaskStartCallback(ExecuteInThread, this));
     }
-    if (runner_) {
-        runner_->Execute(); // start a new thread
-    } else {
+    if (!runner_) {
         HILOG_ERROR("taskpool:: runner_ is nullptr");
+        return false;
     }
+    if (!runner_->Execute()) { // thread creation failed
+        HILOG_ERROR("taskpool:: worker thread start failed");
+        // The thread never runs, so nobody else releases this worker: undo the
+        // registration, pair back the expansion count and delete the object
+        // that was never handed over to the thread.
+        TaskManager::GetInstance().RemoveWorker(this);
+        TaskManager::GetInstance().NotifyWorkerCreateFailed();
+        delete this;
+        // The thread never ran, so no runtime content exists: still decrement
+        // the exit count last for a uniform completion path.
+        TaskManager::GetInstance().NotifyWorkerExited();
+        return false;
+    }
+    return true;
 }
 
 #if !defined(WINDOWS_PLATFORM) && !defined(MAC_PLATFORM)
@@ -230,10 +262,18 @@ void Worker::ExecuteInThread(const void* data)
         napi_create_runtime(worker->hostEnv_, &worker->workerEnv_);
         if (worker->workerEnv_ == nullptr) {
             HILOG_ERROR("taskpool:: worker create runtime failed");
+            // Always deregister before self-deletion: under shutdown the registry
+            // must not keep a pointer this thread is about to delete, because the
+            // manager destructor iterates the registry before it waits for exits.
             TaskManager::GetInstance().RemoveWorker(worker);
-            TaskManager::GetInstance().NotifyWorkerCreateFailed();
+            if (!TaskManager::IsShutdown()) {
+                TaskManager::GetInstance().NotifyWorkerCreateFailed();
+            }
             delete worker;
             worker = nullptr;
+            // Decrement the exit count last: the manager may free tasks_ as soon
+            // as it observes zero, so nothing of this worker may run afterwards.
+            TaskManager::GetInstance().NotifyWorkerExited();
             return;
         }
         #if defined(ENABLE_CONCURRENCY_INTEROP)
@@ -250,11 +290,16 @@ void Worker::ExecuteInThread(const void* data)
 #if defined(ENABLE_CONCURRENCY_INTEROP)
         TaskManager::GetInstance().DetachWorkerFromAniVm(worker);
 #endif
+        // Always deregister before self-deletion, see the runtime-failure branch.
         TaskManager::GetInstance().RemoveWorker(worker);
-        TaskManager::GetInstance().NotifyWorkerCreateFailed();
+        if (!TaskManager::IsShutdown()) {
+            TaskManager::GetInstance().NotifyWorkerCreateFailed();
+        }
         worker->ReleaseWorkerThreadContent();
         delete worker;
         worker = nullptr;
+        // Decrement the exit count last, see the runtime-failure branch.
+        TaskManager::GetInstance().NotifyWorkerExited();
         return;
     }
     // save the worker tid
@@ -270,7 +315,11 @@ void Worker::ExecuteInThread(const void* data)
     // Init debugger task post signal
     ConcurrentHelper::UvHandleInit(loop, worker->debuggerOnPostTaskSignal_, Worker::HandleDebuggerTask, worker);
 #endif
-    if (worker->PrepareForWorkerInstance()) {
+    // Publish the handle readiness and read the pending release request as one
+    // mutex-serialized handshake with PostReleaseSignal (see its comment).
+    bool exitRequested = worker->PublishReadyAndCheckRequest();
+    bool enterLoop = worker->PrepareForWorkerInstance() && !exitRequested;
+    if (enterLoop) {
         // Call after uv_async_init
         worker->NotifyWorkerCreated();
 #if defined(ENABLE_TASKPOOL_FFRT)
@@ -279,18 +328,27 @@ void Worker::ExecuteInThread(const void* data)
 #endif
         worker->RunLoop();
     } else {
-        HILOG_ERROR("taskpool:: Worker PrepareForWorkerInstance fail");
-        TaskManager::GetInstance().NotifyWorkerCreateFailed();
+        HILOG_ERROR("taskpool:: Worker PrepareForWorkerInstance fail or exit requested");
+        if (!TaskManager::IsShutdown()) {
+            TaskManager::GetInstance().NotifyWorkerCreateFailed();
+        }
         worker->CloseHandles();
     }
 #if defined(ENABLE_CONCURRENCY_INTEROP)
     TaskManager::GetInstance().DetachWorkerFromAniVm(worker);
 #endif
+    // Always deregister before self-deletion, see the runtime-failure branch.
     TaskManager::GetInstance().RemoveWorker(worker);
-    TaskManager::GetInstance().CountTraceForWorker();
+    if (!TaskManager::IsShutdown()) {
+        TaskManager::GetInstance().CountTraceForWorker();
+    }
     worker->ReleaseWorkerThreadContent();
     delete worker;
     worker = nullptr;
+    // Decrement the exit count last: only after the runtime teardown (whose env
+    // cleanup hooks may still touch tasks) is the worker fully finished, and
+    // the manager may then safely free tasks_ and the remaining state.
+    TaskManager::GetInstance().NotifyWorkerExited();
 }
 
 bool Worker::PrepareForWorkerInstance()
@@ -740,11 +798,28 @@ void Worker::HandleFunctionResult(napi_env env, Task* task)
 
 void Worker::PostReleaseSignal()
 {
-    if (UNLIKELY(!ConcurrentHelper::IsUvActive(clearWorkerSignal_))) {
-        HILOG_ERROR("taskpool:: clearWorkerSignal_ is nullptr or closed");
-        return;
+    // The whole handshake step runs under releaseSignalMutex_: the request store,
+    // the readiness check and the send are one linearized section, so a worker
+    // that did not observe the request is strictly ordered before this section -
+    // it published readiness and the send below reaches a valid, active handle
+    // (closing is serialized by the same mutex, see CloseHandles).
+    std::lock_guard<std::mutex> lock(releaseSignalMutex_);
+    releaseRequested_.store(true, std::memory_order_relaxed);
+    if (handleReady_.load(std::memory_order_relaxed) &&
+        ConcurrentHelper::IsUvActive(clearWorkerSignal_)) {
+        uv_async_send(clearWorkerSignal_);
     }
-    uv_async_send(clearWorkerSignal_);
+}
+
+bool Worker::PublishReadyAndCheckRequest()
+{
+    // The counterpart critical section of PostReleaseSignal: publishing readiness
+    // and reading the request are linearized with the sender's store, so either
+    // this read observes the request (early exit) or the sender's later section
+    // observes the readiness and sends the signal into the loop.
+    std::lock_guard<std::mutex> lock(releaseSignalMutex_);
+    handleReady_.store(true, std::memory_order_relaxed);
+    return releaseRequested_.load(std::memory_order_relaxed);
 }
 
 bool Worker::IsRunnable(uint64_t currTime) const
