@@ -223,32 +223,16 @@ void AsyncLockManager::Destructor(napi_env env, void *data, [[maybe_unused]] voi
 {
     std::unique_ptr<AsyncLockIdentity> identity(reinterpret_cast<AsyncLockIdentity *>(data));
     std::unique_lock<std::mutex> guard(lockMutex);
-    if (identity->isAnonymous) {
-        // no way to have >1 reference to an anonymous lock
-        auto it = anonymousLockMap.find(identity->id);
-        if ((it == anonymousLockMap.end())) {
-            return;
-        }
-        AsyncLock *asyncLock = it->second;
-        asyncLock->DecRefCount();
-        if (!asyncLock->IsReadyForDeletion()) {
-            return;
-        }
-        anonymousLockMap.erase(it);
-        delete asyncLock;
-    } else {
-        auto it = lockMap.find(identity->name);
-        if ((it == lockMap.end())) {
-            return;
-        }
-        AsyncLock *asyncLock = it->second;
-        asyncLock->DecRefCount();
-        if (!asyncLock->IsReadyForDeletion()) {
-            return;
-        }
-        lockMap.erase(it);
-        delete asyncLock;
+    AsyncLock *asyncLock = FindAsyncLockUnsafe(identity.get());
+    if (asyncLock == nullptr) {
+        return;
     }
+    asyncLock->DecRefCount();
+    if (!asyncLock->IsReadyForDeletion()) {
+        return;
+    }
+    guard.unlock();
+    CheckAndRemoveLock(*identity, asyncLock);
 }
 
 void AsyncLockManager::CheckAndRemoveLock(const AsyncLockIdentity &ident, AsyncLock *lock)
@@ -352,13 +336,18 @@ napi_value AsyncLockManager::Query(napi_env env, napi_callback_info cbinfo)
     {
         std::unique_lock<std::mutex> guard(lockMutex);
         lock = FindAsyncLockUnsafe(&identity);
+        if (lock != nullptr) {
+            lock->EnterNativeOp();
+        }
     }
     if (lock == nullptr) {
         ErrorHelper::ThrowError(env, ErrorHelper::ERR_NO_SUCH_ASYNCLOCK);
         return undefined;
     }
 
-    return CreateLockState(env, lock);
+    napi_value state = CreateLockState(env, lock);
+    lock->ExitNativeOp();
+    return state;
 }
 
 napi_value AsyncLockManager::QueryAll(napi_env env, napi_callback_info cbinfo)

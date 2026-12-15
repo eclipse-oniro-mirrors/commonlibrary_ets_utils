@@ -51,11 +51,21 @@ public:
 
     // Increment the reference counter
     uint32_t IncRefCount();
-    // Decrement the reference counter.
-    // When the counter gets 0 the method deletes the instance if possible.
-    // Any way you cannot use the instance if the method returns 0.
+    // Decrement the reference counter. Deletion is deferred: the instance is
+    // deleted only when the counter is 0 and no requests and no in-flight
+    // native operations remain; callers must keep it protected (e.g. hold
+    // AsyncLockManager::lockMutex) while using it after the counter reaches 0.
     uint32_t DecRefCount();
     bool IsReadyForDeletion();
+
+    // Marks the start of a native operation that keeps using the lock across
+    // an unlock/callback/re-lock window. The lock cannot be deleted while
+    // such an operation is in flight.
+    void EnterNativeOp();
+    // Ends a native operation. Must be the last method ever called on the
+    // instance: it deletes the lock when the last operation ends and the
+    // lock is otherwise ready for deletion.
+    void ExitNativeOp();
 
     // Release the callback and signal references owned by a request that was
     // never queued (early reject / invalid env path in LockAsync).
@@ -81,6 +91,11 @@ public:
     }
 
 private:
+    bool ReadyForDeletionUnsafe() const
+    {
+        return refCount_ == 0 && inflightOps_ == 0 && pendingList_.empty() && heldList_.empty();
+    }
+
     bool CanAcquireLockUnsafe(LockMode mode);
     bool CanAcquireLock(LockMode mode);
     napi_value CreateLockInfo(napi_env env, const LockRequest *rq);
@@ -95,6 +110,7 @@ private:
     uint32_t anonymousLockId_ {};  // 0 for Non-anonymous lock
     std::mutex asyncLockMutex_;
     uint32_t refCount_ = 1;
+    uint32_t inflightOps_ = 0;
 };
 
 }  // namespace Commonlibrary::Concurrent::LocksModule
