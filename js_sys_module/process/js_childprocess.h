@@ -138,18 +138,23 @@ namespace OHOS::JsSysModule::Process {
         ~ChildProcess();
 
     private:
-        static void ReadStdOut(napi_env env, void* data);
-        static void EndStdOut(napi_env env, napi_status status, void* buffer);
-        static void ReadStdErr(napi_env env, void* data);
-        static void EndStdErr(napi_env env, napi_status status, void* buffer);
+        static void ReadStdData(napi_env env, void* data);
+        static void EndStdioWork(napi_env env, napi_status status, void* buffer);
         static void TimeoutListener(napi_env env, void* data);
         std::string RequireStrValue(napi_env env, const napi_value strValue);
         int GetValidSignal(napi_env env, const napi_value signo);
         void CreateWorker(napi_env env);
+        int CreatePipes();
+        void ExecChild(const std::string& command);
+        void StartTimeoutWork(napi_env env);
+        std::shared_ptr<StdInfo> MakeStdInfo(int fd);
+        void QueueStdioWork(napi_env env, const std::shared_ptr<StdInfo>& info, const char* name,
+            napi_async_execute_callback execute, napi_async_complete_callback complete);
+        napi_value ResolveStdOutput(napi_env env, const std::shared_ptr<StdInfo>& info) const;
 
-        OptionsInfo* optionsInfo_ {nullptr};
-        StdInfo* stdOutInfo_ {nullptr};
-        StdInfo* stdErrInfo_ {nullptr};
+        std::shared_ptr<OptionsInfo> optionsInfo_ {nullptr};
+        std::shared_ptr<StdInfo> stdOutInfo_ {nullptr};
+        std::shared_ptr<StdInfo> stdErrInfo_ {nullptr};
 
         int exitCode_ {};
         int stdOutFd_[2] {};
