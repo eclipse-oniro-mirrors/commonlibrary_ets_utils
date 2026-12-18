@@ -316,6 +316,7 @@ private:
     std::atomic<bool> isPerformIdle_ = false;
     std::atomic<uint32_t> taskIdSalt_ = 1;
     std::atomic<uint64_t> backgroundShrinkTime_ {0};
+    std::atomic<bool> skipNextWorkerLog_ = false;
 
     friend class TaskGroupManager;
     friend class NativeEngineTest;

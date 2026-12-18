@@ -1974,12 +1974,17 @@ uint32_t TaskManager::GetTotalTaskNum() const
 void TaskManager::AddCountTraceForWorkerLog(bool needLog, int64_t threadNum, int64_t idleThreadNum,
                                             int64_t timeoutThreadNum)
 {
-    if (needLog && threadNum > 1) {
-        // A: all workers num, R: running workers num, I: idle workers num, O: timeout workers num
-        HILOG_INFO("taskpool:: A:%{public}s, R:%{public}s, I:%{public}s, O:%{public}s",
-            std::to_string(threadNum).c_str(), std::to_string(threadNum - idleThreadNum).c_str(),
-            std::to_string(idleThreadNum).c_str(), std::to_string(timeoutThreadNum).c_str());
+    if (!needLog || threadNum <= 1) {
+        return;
     }
+    if (skipNextWorkerLog_) {
+        skipNextWorkerLog_ = false;
+        return;
+    }
+    skipNextWorkerLog_ = true;
+    HILOG_INFO("taskpool:: A:%{public}s, R:%{public}s, I:%{public}s, O:%{public}s",
+        std::to_string(threadNum).c_str(), std::to_string(threadNum - idleThreadNum).c_str(),
+        std::to_string(idleThreadNum).c_str(), std::to_string(timeoutThreadNum).c_str());
 }
 
 bool TaskManager::ExecuteTaskStartExecution(uint32_t taskId, Priority priority)
