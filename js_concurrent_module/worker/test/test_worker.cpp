@@ -7990,3 +7990,18 @@ HWTEST_F(WorkersTest, PostMessageToHostTest004, testing::ext::TestSize.Level0)
     result = Worker_Terminate(env, global);
     ASSERT_TRUE(result != nullptr);
 }
+
+/**
+ * @tc.name: WorkerRunnerExecuteGuardTest001
+ * @tc.desc: A second WorkerRunner::Execute call returns true without replacing
+ *           the already started inner runner.
+ * @tc.type: FUNC
+ */
+HWTEST_F(WorkersTest, WorkerRunnerExecuteGuardTest001, testing::ext::TestSize.Level0)
+{
+    WorkerRunner runner(WorkerStartCallback([](void* data) {}));
+    bool first = runner.Execute(); // spawns the inner thread, false on success
+    bool second = runner.Execute(); // guard: already exists, true without respawning
+    ASSERT_FALSE(first);
+    ASSERT_TRUE(second);
+}

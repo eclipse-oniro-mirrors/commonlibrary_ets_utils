@@ -250,13 +250,23 @@ void AsyncRunner::ExecuteTaskImmediately(AsyncRunner* asyncRunner, Task* task)
     std::string message = " task " + std::to_string(task->taskId_) + " in asyncRunner " +
                         std::to_string(asyncRunner->runnerId_) + " immediately.";
     HILOG_DEBUG("taskpool::%{public}s", message.c_str());
-    task->IncreaseRefCount();
-    TaskManager::GetInstance().IncreaseSendDataRefCount(task->taskId_);
-    task->UpdateTaskStateToWaiting();
-    task->StoreEnqueueTime();
-    TaskManager::GetInstance().EnqueueTaskId(task->taskId_, task->asyncTaskPriority_);
-    message += " " + task->enqueueTime_;
-    TaskManager::GetInstance().PushLog(message);
+    bool enqueued = false;
+    {
+        std::lock_guard<std::recursive_mutex> taskLock(task->taskMutex_);
+        if (task->UpdateTaskStateToWaiting()) {
+            task->IncreaseRefCount();
+            TaskManager::GetInstance().IncreaseSendDataRefCount(task->taskId_);
+            task->StoreEnqueueTime();
+            TaskManager::GetInstance().EnqueueTaskId(task->taskId_, task->asyncTaskPriority_);
+            message += " " + task->enqueueTime_;
+            TaskManager::GetInstance().PushLog(message);
+            enqueued = true;
+        }
+    }
+    if (!enqueued) {
+        asyncRunner->TriggerRejectErrorTimer(task, ErrorHelper::ERR_ASYNCRUNNER_TASK_CANCELED);
+        asyncRunner->TriggerWaitingTask();
+    }
 }
 
 bool AsyncRunner::AddTasksToAsyncRunner(AsyncRunner* asyncRunner, Task* task)
@@ -296,27 +306,40 @@ void AsyncRunner::TriggerRejectErrorTimer(Task* task, int32_t errCode, bool isWa
 
 void AsyncRunner::TriggerWaitingTask()
 {
-    std::unique_lock<std::shared_mutex> lock(taskMutex_);
-    DecreaseRunningCount();
-    Task* task = nullptr;
-    std::string message = "";
-    while (runningCount_ < runningCapacity_) {
-        if (tasks_.empty()) {
-            HILOG_DEBUG("taskpool:: asyncRunner %{public}s empty.", std::to_string(runnerId_).c_str());
-            break;
+    std::vector<Task*> canceledTasks;
+    {
+        std::unique_lock<std::shared_mutex> lock(taskMutex_);
+        DecreaseRunningCount();
+        Task* task = nullptr;
+        std::string message = "";
+        while (runningCount_ < runningCapacity_) {
+            if (tasks_.empty()) {
+                HILOG_DEBUG("taskpool:: asyncRunner %{public}s empty.", std::to_string(runnerId_).c_str());
+                break;
+            }
+            task = tasks_.front();
+            tasks_.pop_front();
+            {
+                std::lock_guard<std::recursive_mutex> taskLock(task->taskMutex_);
+                if (!task->UpdateTaskStateToWaiting()) {
+                    canceledTasks.push_back(task);
+                    continue;
+                }
+                runningCount_.fetch_add(1);
+                task->IncreaseRefCount();
+                TaskManager::GetInstance().IncreaseSendDataRefCount(task->taskId_);
+                message = " Trig task " + std::to_string(task->taskId_) + " in asyncRunner " +
+                          std::to_string(runnerId_);
+                HILOG_DEBUG("taskpool::%{public}s.", message.c_str());
+                task->StoreEnqueueTime();
+                message += ". " + task->enqueueTime_;
+                TaskManager::GetInstance().PushLog(message);
+                TaskManager::GetInstance().EnqueueTaskId(task->taskId_, task->asyncTaskPriority_);
+            }
         }
-        task = tasks_.front();
-        tasks_.pop_front();
-        runningCount_.fetch_add(1);
-        task->IncreaseRefCount();
-        TaskManager::GetInstance().IncreaseSendDataRefCount(task->taskId_);
-        task->taskState_ = ExecuteState::WAITING;
-        message = " Trig task " + std::to_string(task->taskId_) + " in asyncRunner " + std::to_string(runnerId_);
-        HILOG_DEBUG("taskpool::%{public}s.", message.c_str());
-        task->StoreEnqueueTime();
-        message += ". " + task->enqueueTime_;
-        TaskManager::GetInstance().PushLog(message);
-        TaskManager::GetInstance().EnqueueTaskId(task->taskId_, task->asyncTaskPriority_);
+    }
+    for (Task* canceledTask : canceledTasks) {
+        TriggerRejectErrorTimer(canceledTask, ErrorHelper::ERR_ASYNCRUNNER_TASK_CANCELED);
     }
 }
 

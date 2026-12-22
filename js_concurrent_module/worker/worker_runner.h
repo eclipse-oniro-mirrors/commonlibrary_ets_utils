@@ -41,7 +41,7 @@ public:
         explicit WorkerInnerRunner(const WorkerRunner* runner);
         ~WorkerInnerRunner() override
         {
-            uv_thread_join(&tId_);
+            JoinOrDetach();
         }
 
         void Run() override;

@@ -2147,6 +2147,7 @@ std::tuple<void*, void*> Task::GetSerializeResult(napi_env env, napi_value func,
                                              defaultCloneSendable, &serializationArguments, errString);
 #endif
     if (status != napi_ok || serializationArguments == nullptr) { // LOCV_EXCL_BR_LINE
+        napi_delete_serialization_data(env, serializationFunction);
         errMessage = "taskpool: failed to serialize arguments.\nSerialize error: " + errString;
         HILOG_ERROR("%{public}s", errMessage.c_str());
         ErrorHelper::ThrowError(env, ErrorHelper::ERR_WORKER_SERIALIZATION, errMessage.c_str());

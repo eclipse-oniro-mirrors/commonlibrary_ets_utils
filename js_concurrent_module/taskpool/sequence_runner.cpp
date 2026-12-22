@@ -164,14 +164,25 @@ napi_value SequenceRunner::Execute(napi_env env, napi_callback_info cbinfo)
     }
     std::string message = "";
     if (seqRunner->UpdateCurrentTaskId(task->taskId_)) {
-        task->StoreEnqueueTime();
-        message = " taskId " + std::to_string(task->taskId_) + " in seqRunner " + std::to_string(seqRunnerId) +
-                " immediately.";
-        HILOG_DEBUG("taskpool::%{public}s", message.c_str());
-        message += " " + task->enqueueTime_;
-        task->IncreaseRefCount();
-        task->UpdateTaskStateToWaiting();
-        ExecuteTaskImmediately(task->taskId_, seqRunner->priority_);
+        bool enqueued = false;
+        {
+            std::lock_guard<std::recursive_mutex> taskLock(task->taskMutex_);
+            if (task->UpdateTaskStateToWaiting()) {
+                task->StoreEnqueueTime();
+                message = " taskId " + std::to_string(task->taskId_) + " in seqRunner " + std::to_string(seqRunnerId) +
+                        " immediately.";
+                HILOG_DEBUG("taskpool::%{public}s", message.c_str());
+                message += " " + task->enqueueTime_;
+                task->IncreaseRefCount();
+                ExecuteTaskImmediately(task->taskId_, seqRunner->priority_);
+                enqueued = true;
+            }
+        }
+        if (!enqueued) {
+            CancelTaskMessage* cancelMsg = new CancelTaskMessage(ExecuteState::CANCELED, task->taskId_);
+            task->TriggerCancel(cancelMsg);
+            SequenceRunnerManager::GetInstance().TriggerSeqRunner(env, task);
+        }
     } else {
         message = " add taskId: " + std::to_string(task->taskId_) + " to seqRunner " +
                 std::to_string(seqRunnerId) + ".";
@@ -203,8 +214,20 @@ void SequenceRunner::TriggerTask(napi_env env)
     }
     Task* task = tasks_.front();
     tasks_.pop_front();
-    bool isEmpty = false;
-    while (task->taskState_ == ExecuteState::CANCELED) {
+    bool taskDispatched = false;
+    while (!taskDispatched) {
+        std::unique_lock<std::recursive_mutex> taskLock(task->taskMutex_);
+        if (task->UpdateTaskStateToWaiting()) {
+            currentTaskId_ = task->taskId_;
+            task->IncreaseRefCount();
+            HILOG_DEBUG("seqRunner:: Trigger task %{public}s in seqRunner %{public}s.",
+                        std::to_string(task->taskId_).c_str(), std::to_string(runnerId_).c_str());
+            task->StoreEnqueueTime();
+            TaskManager::GetInstance().EnqueueTaskId(task->taskId_, priority_);
+            taskDispatched = true;
+            break;
+        }
+        taskLock.unlock();
         if (refCount_ > 0) {
             refCount_--;
         }
@@ -216,20 +239,10 @@ void SequenceRunner::TriggerTask(napi_env env)
             HILOG_DEBUG("seqRunner:: seqRunner %{public}s empty in cancel loop.",
                         std::to_string(runnerId_).c_str());
             currentTaskId_ = 0;
-            isEmpty = true;
             break;
         }
         task = tasks_.front();
         tasks_.pop_front();
-    }
-    if (!isEmpty) {
-        currentTaskId_ = task->taskId_;
-        task->IncreaseRefCount();
-        task->taskState_ = ExecuteState::WAITING;
-        HILOG_DEBUG("seqRunner:: Trigger task %{public}s in seqRunner %{public}s.",
-                    std::to_string(task->taskId_).c_str(), std::to_string(runnerId_).c_str());
-        task->StoreEnqueueTime();
-        TaskManager::GetInstance().EnqueueTaskId(task->taskId_, priority_);
     }
 }
 

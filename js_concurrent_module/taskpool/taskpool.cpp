@@ -859,8 +859,16 @@ napi_value TaskPool::ExecutePeriodically(napi_env env, napi_callback_info cbinfo
     };
     auto [serFunction, serArguments] = Task::GetSerializeResult(env, func, args, params);
     if (serFunction == nullptr || serArguments == nullptr) { // LOCV_EXCL_BR_LINE
+        if (serFunction != nullptr) {
+            napi_delete_serialization_data(env, serFunction);
+        }
+        if (serArguments != nullptr) {
+            napi_delete_serialization_data(env, serArguments);
+        }
         return nullptr;
     }
+    napi_delete_serialization_data(env, serFunction);
+    napi_delete_serialization_data(env, serArguments);
 
     TriggerTimer(env, periodicTask, period);
     return nullptr;

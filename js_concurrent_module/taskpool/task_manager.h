@@ -23,6 +23,7 @@
 #include <mutex>
 #include <set>
 #include <shared_mutex>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -216,6 +217,8 @@ private:
     void DispatchAndTryExpandInner();
     static void TryExpand(const uv_timer_t* req = nullptr);
     static void DispatchAndTryExpand(const uv_async_t* req);
+    static void StopTaskManagerLoop(const uv_async_t* req);
+    void StopManagerThread();
     static void TriggerLoadBalance(const uv_timer_t* req);
     static void PrintLogs(uv_work_t* req);
     static void PrintLogsEnd(uv_work_t* req, int status);
@@ -279,6 +282,10 @@ private:
     uv_timer_t* balanceTimer_ = nullptr;
     uv_timer_t* expandTimer_ = nullptr;
     uv_async_t* dispatchHandle_ = nullptr;
+    uv_async_t* stopHandle_ = nullptr;
+    std::thread workerManagerThread_;
+    std::mutex stopMutex_;
+    std::atomic<bool> isStopping_ = false;
     std::atomic<bool> suspend_ = false;
     std::atomic<uint32_t> retryCount_ = 0;
     std::atomic<uint32_t> expandingCount_ = 0;

@@ -101,15 +101,7 @@ TaskManager::TaskManager()
 TaskManager::~TaskManager()
 {
     HILOG_INFO("taskpool:: ~TaskManager");
-    TimerStop(balanceTimer_, "taskpool:: balanceTimer_ is nullptr");
-    TimerStop(expandTimer_, "taskpool:: expandTimer_ is nullptr");
-
-    ConcurrentHelper::UvHandleClose(dispatchHandle_);
-    isHandleInited_ = false;
-
-    if (loop_ != nullptr) {
-        uv_stop(loop_);
-    }
+    StopManagerThread();
 
     {
         std::lock_guard<std::recursive_mutex> lock(workersMutex_);
@@ -140,6 +132,34 @@ TaskManager::~TaskManager()
         runningTasks_.clear();
     }
     CountTraceForWorker();
+}
+
+void TaskManager::StopManagerThread()
+{
+    {
+        std::lock_guard<std::mutex> lock(stopMutex_);
+        isStopping_.store(true, std::memory_order_release);
+        if (isHandleInited_.load(std::memory_order_acquire) && stopHandle_ != nullptr) {
+            uv_async_send(stopHandle_);
+        }
+    }
+    if (workerManagerThread_.joinable()) {
+        if (workerManagerThread_.get_id() != std::this_thread::get_id()) {
+            workerManagerThread_.join();
+        } else {
+            workerManagerThread_.detach();
+        }
+        return;
+    }
+    // The manager thread never started: tear the loop down from this thread.
+    TimerStop(balanceTimer_, "taskpool:: balanceTimer_ is nullptr");
+    TimerStop(expandTimer_, "taskpool:: expandTimer_ is nullptr");
+    ConcurrentHelper::UvHandleClose(dispatchHandle_);
+    ConcurrentHelper::UvHandleClose(stopHandle_);
+    isHandleInited_ = false;
+    if (loop_ != nullptr) {
+        uv_stop(loop_);
+    }
 }
 
 void TaskManager::TimerInit(uv_timer_t*& timer, bool startFlag, uv_timer_cb cb, uint64_t repeat)
@@ -356,13 +376,19 @@ void TaskManager::CheckForBlockedWorkers()
 void TaskManager::TryTriggerExpand()
 {
     // post the signal to notify the monitor thread to expand
-    if (UNLIKELY(!isHandleInited_)) {
-        NotifyExecuteTask();
+    {
+        std::lock_guard<std::mutex> lock(stopMutex_);
+        if (UNLIKELY(isStopping_.load(std::memory_order_acquire))) {
+            return;
+        }
+        if (LIKELY(isHandleInited_.load(std::memory_order_acquire))) {
+            ConcurrentHelper::UvCheckAndAsyncSend(dispatchHandle_);
+            return;
+        }
         needChecking_ = true;
-        HILOG_WARN("taskpool:: the dispatchHandle_ is nullptr");
-        return;
     }
-    ConcurrentHelper::UvCheckAndAsyncSend(dispatchHandle_);
+    NotifyExecuteTask();
+    HILOG_WARN("taskpool:: the dispatchHandle_ is nullptr");
 }
 
 #if defined(OHOS_PLATFORM)
@@ -701,6 +727,18 @@ void TaskManager::TryExpandWithCheckIdle()
     }
 }
 
+void TaskManager::StopTaskManagerLoop(const uv_async_t* req)
+{
+    (void)req;
+    TaskManager& taskManager = TaskManager::GetInstance();
+    std::lock_guard<std::mutex> lock(taskManager.stopMutex_);
+    taskManager.isHandleInited_.store(false, std::memory_order_release);
+    taskManager.TimerStop(taskManager.balanceTimer_, "taskpool:: balanceTimer_ is nullptr");
+    taskManager.TimerStop(taskManager.expandTimer_, "taskpool:: expandTimer_ is nullptr");
+    ConcurrentHelper::UvHandleClose(taskManager.dispatchHandle_);
+    ConcurrentHelper::UvHandleClose(taskManager.stopHandle_);
+}
+
 void TaskManager::RunTaskManager()
 {
     loop_ = uv_loop_new();
@@ -709,24 +747,33 @@ void TaskManager::RunTaskManager()
         return;
     }
     ConcurrentHelper::UvHandleInit(loop_, dispatchHandle_, TaskManager::DispatchAndTryExpand);
+    ConcurrentHelper::UvHandleInit(loop_, stopHandle_, TaskManager::StopTaskManagerLoop);
 
     TimerInit(balanceTimer_, true, reinterpret_cast<uv_timer_cb>(TaskManager::TriggerLoadBalance), TRIGGER_INTERVAL);
     expandTimer_ = new uv_timer_t;
     uv_timer_init(loop_, expandTimer_);
 
-    isHandleInited_ = true;
+    {
+        std::lock_guard<std::mutex> lock(stopMutex_);
+        isHandleInited_.store(true, std::memory_order_release);
+        if (UNLIKELY(isStopping_.load(std::memory_order_acquire))) {
+            uv_async_send(stopHandle_);
+        } else if (UNLIKELY(needChecking_)) {
+            needChecking_ = false;
+            uv_async_send(dispatchHandle_);
+        }
+    }
 #if defined IOS_PLATFORM || defined MAC_PLATFORM
     pthread_setname_np("OS_TaskManager");
 #else
     pthread_setname_np(pthread_self(), "OS_TaskManager");
 #endif
-    if (UNLIKELY(needChecking_)) {
-        needChecking_ = false;
-        uv_async_send(dispatchHandle_);
-    }
 #if defined(OHOS_PLATFORM)
     auto workerEngine = reinterpret_cast<NativeEngine*>(hostEnv_);
     workerEngine->SetTaskpoolShrinkCallback([this](bool inBackground) {
+        if (UNLIKELY(this->isStopping_.load(std::memory_order_acquire))) {
+            return;
+        }
         this->NotifyShrinkByInBackground(inBackground);
     });
 #endif
@@ -1090,8 +1137,7 @@ void TaskManager::InitTaskManager(napi_env env)
         // Add a reserved thread for taskpool
         TryCreateWorkerForPerformance();
         // Create a timer to manage worker threads
-        std::thread workerManager([this] {this->RunTaskManager();});
-        workerManager.detach();
+        workerManagerThread_ = std::thread([this] { this->RunTaskManager(); });
     }
 }
 

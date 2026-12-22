@@ -126,6 +126,12 @@ public:
     static void CleanupTaskManager();
     static bool ExecuteInThreadRuntimeCreateFail(napi_env env);
     static bool StopTaskManagerLoop();
+    static bool AsyncExecuteTaskImmediatelyCanceledSkips(napi_env env);
+    static bool AsyncTriggerWaitingTaskSkipsCanceled(napi_env env);
+    static bool SeqRunnerTriggerTaskDispatchesFront(napi_env env);
+    static bool GetSerializeResultReleasesFuncOnArgsFail(napi_env env);
+    static bool TaskManagerDestructorTeardownBranches();
+    static bool TryTriggerExpandStoppingAndStopLoopBody();
 
     class ExceptionScope {
     public:
