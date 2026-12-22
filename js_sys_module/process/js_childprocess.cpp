@@ -73,44 +73,55 @@ namespace OHOS::JsSysModule::Process {
         {"SIGSYS", 31}
     };
 
-    void ChildProcess::Spawn(napi_env env, napi_value command)
+    int ChildProcess::CreatePipes()
     {
-        int ret = pipe(stdOutFd_);
-        if (ret < 0) {
+        if (pipe(stdOutFd_) < 0) {
             HILOG_ERROR("ChildProcess:: pipe1 failed %{public}d", errno);
-            return;
+            return -1;
         }
     #ifndef CROSS_PLATFORM
         fdsan_exchange_owner_tag(stdOutFd_[0], 0, LOG_DOMAIN);
         fdsan_exchange_owner_tag(stdOutFd_[1], 0, LOG_DOMAIN);
     #endif
-        ret = pipe(stdErrFd_);
-        if (ret < 0) {
+        if (pipe(stdErrFd_) < 0) {
             HILOG_ERROR("ChildProcess:: pipe2 failed %{public}d", errno);
-            return;
+            return -1;
         }
     #ifndef CROSS_PLATFORM
         fdsan_exchange_owner_tag(stdErrFd_[0], 0, LOG_DOMAIN);
         fdsan_exchange_owner_tag(stdErrFd_[1], 0, LOG_DOMAIN);
     #endif
+        return 0;
+    }
+
+    void ChildProcess::ExecChild(const std::string& command)
+    {
+    #ifndef CROSS_PLATFORM
+        fdsan_close_with_tag(stdErrFd_[0], LOG_DOMAIN);
+        stdErrFd_[0] = -1;
+        fdsan_close_with_tag(stdOutFd_[0], LOG_DOMAIN);
+        stdOutFd_[0] = -1;
+    #else
+        close(stdErrFd_[0]);
+        close(stdOutFd_[0]);
+    #endif
+        dup2(stdOutFd_[1], 1);
+        dup2(stdErrFd_[1], 2); // 2:The value of parameter
+        if (execl("/bin/sh", "sh", "-c", command.c_str(), nullptr) == -1) {
+            HILOG_ERROR("ChildProcess:: execl command failed");
+            _exit(127); // 127:The parameter value
+        }
+    }
+
+    void ChildProcess::Spawn(napi_env env, napi_value command)
+    {
+        if (CreatePipes() != 0) {
+            return;
+        }
         std::string strCommnd = RequireStrValue(env, command);
         pid_t pid = fork();
         if (!pid) {
-        #ifndef CROSS_PLATFORM
-            fdsan_close_with_tag(stdErrFd_[0], LOG_DOMAIN);
-            stdErrFd_[0] = -1;
-            fdsan_close_with_tag(stdOutFd_[0], LOG_DOMAIN);
-            stdOutFd_[0] = -1;
-        #else
-            close(stdErrFd_[0]);
-            close(stdOutFd_[0]);
-        #endif
-            dup2(stdOutFd_[1], 1);
-            dup2(stdErrFd_[1], 2); // 2:The value of parameter
-            if (execl("/bin/sh", "sh", "-c", strCommnd.c_str(), nullptr) == -1) {
-                HILOG_ERROR("ChildProcess:: execl command failed");
-                _exit(127); // 127:The parameter value
-            }
+            ExecChild(strCommnd);
         } else if (pid > 0) {
             if (optionsInfo_ == nullptr) {
                 HILOG_ERROR("ChildProcess:: optionsInfo_ is nullptr");
@@ -120,36 +131,7 @@ namespace OHOS::JsSysModule::Process {
             pid_ = pid;
             ppid_ = getpid();
             CreateWorker(env);
-            napi_value resourceName = nullptr;
-            napi_create_string_utf8(env, "TimeoutListener", strlen("TimeoutListener"), &resourceName);
-            napi_status createStatus = napi_create_async_work(
-                env, nullptr, resourceName, TimeoutListener,
-                [](napi_env env, napi_status status, void* data) {
-                    OptionsInfo* optionsInfo = reinterpret_cast<OptionsInfo*>(data);
-                    napi_delete_async_work(env, optionsInfo->worker);
-                    delete optionsInfo;
-                    optionsInfo = nullptr;
-                },
-                reinterpret_cast<void*>(optionsInfo_), &optionsInfo_->worker);
-            napi_status queueStatus = napi_generic_failure;
-            if (createStatus == napi_ok) {
-                queueStatus = napi_queue_async_work_with_qos(env, optionsInfo_->worker, napi_qos_user_initiated);
-            }
-            if (createStatus == napi_ok && queueStatus == napi_ok) {
-                // Ownership of optionsInfo_ is transferred to the timeout async work
-                // here: its complete callback deletes it. Keep using the local pid_
-                // copy afterwards; dereferencing optionsInfo_ past this point would
-                // be a use-after-free once the timeout work has completed.
-                optionsInfo_ = nullptr;
-            } else {
-                // The work never ran, so its complete callback will not free the data.
-                // Drop the work and keep ownership on optionsInfo_ so the destructor release it.
-                HILOG_ERROR("ChildProcess:: timeout work create/queue failed");
-                if (optionsInfo_->worker != nullptr) {
-                    napi_delete_async_work(env, optionsInfo_->worker);
-                    optionsInfo_->worker = nullptr;
-                }
-            }
+            StartTimeoutWork(env);
         #ifndef CROSS_PLATFORM
             fdsan_close_with_tag(stdErrFd_[1], LOG_DOMAIN);
             fdsan_close_with_tag(stdOutFd_[1], LOG_DOMAIN);
@@ -160,6 +142,36 @@ namespace OHOS::JsSysModule::Process {
         } else {
             HILOG_ERROR("ChildProcess:: child process create failed");
         }
+    }
+
+    void ChildProcess::StartTimeoutWork(napi_env env)
+    {
+        napi_value resourceName = nullptr;
+        napi_create_string_utf8(env, "TimeoutListener", strlen("TimeoutListener"), &resourceName);
+        auto holder = std::make_unique<std::shared_ptr<OptionsInfo>>(optionsInfo_);
+        napi_status createStatus = napi_create_async_work(
+            env, nullptr, resourceName, TimeoutListener,
+            [](napi_env env, napi_status status, void* data) {
+                auto infoHolder = reinterpret_cast<std::shared_ptr<OptionsInfo>*>(data);
+                napi_delete_async_work(env, (*infoHolder)->worker);
+                delete infoHolder;
+            },
+            reinterpret_cast<void*>(holder.get()), &optionsInfo_->worker);
+        napi_status queueStatus = napi_generic_failure;
+        if (createStatus == napi_ok) {
+            queueStatus = napi_queue_async_work_with_qos(env, optionsInfo_->worker,
+                napi_qos_user_initiated);
+        }
+        if (createStatus != napi_ok || queueStatus != napi_ok) {
+            HILOG_ERROR("ChildProcess:: timeout work create/queue failed");
+            if (optionsInfo_->worker != nullptr) {
+                napi_delete_async_work(env, optionsInfo_->worker);
+                optionsInfo_->worker = nullptr;
+            }
+            return;
+        }
+        // Ownership is transferred to the async work; the complete callback deletes it.
+        holder.release();
     }
 
     napi_value ChildProcess::Wait(napi_env env)
@@ -195,32 +207,7 @@ namespace OHOS::JsSysModule::Process {
             HILOG_ERROR("ChildProcess:: stdOutInfo_ is nullptr");
             return res;
         }
-        NAPI_CALL(env, napi_create_promise(env, &stdOutInfo_->deferred, &stdOutInfo_->promise));
-        void* data = nullptr;
-        napi_value arrayBuffer = nullptr;
-        std::string stdOutSnapshot;
-        {
-            std::lock_guard<std::mutex> lock(stdOutInfo_->dataMutex);
-            stdOutSnapshot = stdOutInfo_->stdData;
-        }
-        size_t bufferSize = stdOutSnapshot.size() + 1;
-        NAPI_CALL(env, napi_create_arraybuffer(env, bufferSize, &data, &arrayBuffer));
-        if (memcpy_s(data, bufferSize, reinterpret_cast<const void*>(stdOutSnapshot.c_str()),
-            stdOutSnapshot.size()) != EOK) {
-            HILOG_ERROR("ChildProcess:: getOutput memcpy_s failed");
-            NAPI_CALL(env, napi_delete_async_work(env, stdOutInfo_->worker));
-            napi_value res = nullptr;
-            NAPI_CALL(env, napi_get_undefined(env, &res));
-            return res;
-        }
-        // bufferSize is stdData.size() + 1: keep the trailing NUL terminator that
-        // callers expect from the previous implementation.
-        reinterpret_cast<uint8_t*>(data)[stdOutSnapshot.size()] = 0;
-
-        napi_value result = nullptr;
-        NAPI_CALL(env, napi_create_typedarray(env, napi_uint8_array, bufferSize, arrayBuffer, 0, &result));
-        NAPI_CALL(env, napi_resolve_deferred(env, stdOutInfo_->deferred, result));
-        return stdOutInfo_->promise;
+        return ResolveStdOutput(env, stdOutInfo_);
     }
 
     napi_value ChildProcess::GetErrorOutput(napi_env env) const
@@ -231,32 +218,36 @@ namespace OHOS::JsSysModule::Process {
             HILOG_ERROR("ChildProcess:: stdErrInfo_ is nullptr");
             return res;
         }
-        NAPI_CALL(env, napi_create_promise(env, &stdErrInfo_->deferred, &stdErrInfo_->promise));
+        return ResolveStdOutput(env, stdErrInfo_);
+    }
+
+    napi_value ChildProcess::ResolveStdOutput(napi_env env, const std::shared_ptr<StdInfo>& info) const
+    {
+        NAPI_CALL(env, napi_create_promise(env, &info->deferred, &info->promise));
         void* data = nullptr;
         napi_value arrayBuffer = nullptr;
-        std::string stdErrSnapshot;
+        std::string snapshot;
         {
-            std::lock_guard<std::mutex> lock(stdErrInfo_->dataMutex);
-            stdErrSnapshot = stdErrInfo_->stdData;
+            std::lock_guard<std::mutex> lock(info->dataMutex);
+            snapshot = info->stdData;
         }
-        size_t bufferSize = stdErrSnapshot.size() + 1;
+        size_t bufferSize = snapshot.size() + 1;
         NAPI_CALL(env, napi_create_arraybuffer(env, bufferSize, &data, &arrayBuffer));
-        if (memcpy_s(data, bufferSize, reinterpret_cast<const void*>(stdErrSnapshot.c_str()),
-            stdErrSnapshot.size()) != EOK) {
-            HILOG_ERROR("ChildProcess:: getErrOutput memcpy_s failed");
-            NAPI_CALL(env, napi_delete_async_work(env, stdErrInfo_->worker));
+        if (memcpy_s(data, bufferSize, reinterpret_cast<const void*>(snapshot.c_str()),
+            snapshot.size()) != EOK) {
+            HILOG_ERROR("ChildProcess:: getOutput memcpy_s failed");
             napi_value res = nullptr;
             NAPI_CALL(env, napi_get_undefined(env, &res));
             return res;
         }
-        // bufferSize is stdData.size() + 1: keep the trailing NUL terminator that
+        // bufferSize is snapshot.size() + 1: keep the trailing NUL terminator that
         // callers expect from the previous implementation.
-        reinterpret_cast<uint8_t*>(data)[stdErrSnapshot.size()] = 0;
+        reinterpret_cast<uint8_t*>(data)[snapshot.size()] = 0;
 
         napi_value result = nullptr;
         NAPI_CALL(env, napi_create_typedarray(env, napi_uint8_array, bufferSize, arrayBuffer, 0, &result));
-        NAPI_CALL(env, napi_resolve_deferred(env, stdErrInfo_->deferred, result));
-        return stdErrInfo_->promise;
+        NAPI_CALL(env, napi_resolve_deferred(env, info->deferred, result));
+        return info->promise;
     }
 
     napi_value ChildProcess::GetKilled(napi_env env) const
@@ -299,128 +290,100 @@ namespace OHOS::JsSysModule::Process {
 
     void ChildProcess::CreateWorker(napi_env env)
     {
-        // getstdout
-        napi_value resourceName = nullptr;
-        stdOutInfo_ = new StdInfo();
-        if (stdOutInfo_ == nullptr) {
-            HILOG_ERROR("ChildProcess:: memory allocation failed, stdOutInfo_ is nullptr");
-            return;
-        }
-        stdOutInfo_->isNeedRun = isNeedRun_;
-        stdOutInfo_->fd = stdOutFd_[0];
         if (optionsInfo_ == nullptr) {
             HILOG_ERROR("ChildProcess:: optionsInfo_ is nullptr");
             return;
         }
-        stdOutInfo_->pid = optionsInfo_->pid;
-        stdOutInfo_->maxBuffSize = optionsInfo_->maxBuffer;
-        napi_create_string_utf8(env, "ReadStdOut", NAPI_AUTO_LENGTH, &resourceName);
-        napi_create_async_work(env, nullptr, resourceName, ReadStdOut, EndStdOut,
-                               reinterpret_cast<void*>(stdOutInfo_), &stdOutInfo_->worker);
-        napi_queue_async_work_with_qos(env, stdOutInfo_->worker, napi_qos_user_initiated);
-
-        // getstderr
-        stdErrInfo_ = new StdInfo();
-        if (stdErrInfo_ == nullptr) {
-            HILOG_ERROR("ChildProcess:: memory allocation failed, stdErrInfo_ is nullptr");
-            return;
+        stdOutInfo_ = MakeStdInfo(stdOutFd_[0]);
+        if (stdOutInfo_ != nullptr) {
+            QueueStdioWork(env, stdOutInfo_, "ReadStdOut", ReadStdData, EndStdioWork);
         }
-        stdErrInfo_->isNeedRun = isNeedRun_;
-        stdErrInfo_->fd = stdErrFd_[0];
-        stdErrInfo_->pid = optionsInfo_->pid;
-        stdErrInfo_->maxBuffSize = optionsInfo_->maxBuffer;
-        napi_create_string_utf8(env, "ReadStdErr", NAPI_AUTO_LENGTH, &resourceName);
-        napi_create_async_work(env, nullptr, resourceName, ReadStdErr, EndStdErr,
-                               reinterpret_cast<void*>(stdErrInfo_), &stdErrInfo_->worker);
-        napi_queue_async_work_with_qos(env, stdErrInfo_->worker, napi_qos_user_initiated);
+        stdErrInfo_ = MakeStdInfo(stdErrFd_[0]);
+        if (stdErrInfo_ != nullptr) {
+            QueueStdioWork(env, stdErrInfo_, "ReadStdErr", ReadStdData, EndStdioWork);
+        }
     }
 
-    void ChildProcess::ReadStdOut(napi_env env, void* data)
+    std::shared_ptr<StdInfo> ChildProcess::MakeStdInfo(int fd)
     {
-        auto stdOutInfo = reinterpret_cast<StdInfo*>(data);
-        char childStdout[MAXSIZE] = {0};
-        if (stdOutInfo->isNeedRun == nullptr) {
+        auto info = std::make_shared<StdInfo>();
+        info->isNeedRun = isNeedRun_;
+        info->fd = fd;
+        info->pid = optionsInfo_->pid;
+        info->maxBuffSize = optionsInfo_->maxBuffer;
+        return info;
+    }
+
+    void ChildProcess::QueueStdioWork(napi_env env, const std::shared_ptr<StdInfo>& info, const char* name,
+        napi_async_execute_callback execute, napi_async_complete_callback complete)
+    {
+        napi_value resourceName = nullptr;
+        napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &resourceName);
+        auto holder = std::make_unique<std::shared_ptr<StdInfo>>(info);
+        napi_status createStatus = napi_create_async_work(env, nullptr, resourceName, execute, complete,
+            reinterpret_cast<void*>(holder.get()), &info->worker);
+        napi_status queueStatus = napi_generic_failure;
+        if (createStatus == napi_ok) {
+            queueStatus = napi_queue_async_work_with_qos(env, info->worker, napi_qos_user_initiated);
+        }
+        if (createStatus != napi_ok || queueStatus != napi_ok) {
+            HILOG_ERROR("ChildProcess:: stdio work create/queue failed");
+            if (info->worker != nullptr) {
+                napi_delete_async_work(env, info->worker);
+                info->worker = nullptr;
+            }
             return;
         }
-        while (stdOutInfo->isNeedRun->load(std::memory_order_acquire)) {
-            auto readSize = read(stdOutInfo->fd, childStdout, sizeof(childStdout) - 1);
+        // Ownership is transferred to the async work; EndStdioWork deletes it.
+        holder.release();
+    }
+
+    void ChildProcess::ReadStdData(napi_env env, void* data)
+    {
+        auto stdInfo = (*(reinterpret_cast<std::shared_ptr<StdInfo>*>(data))).get();
+        char childStdio[MAXSIZE] = {0};
+        if (stdInfo->isNeedRun == nullptr) {
+            return;
+        }
+        while (stdInfo->isNeedRun->load(std::memory_order_acquire)) {
+            auto readSize = read(stdInfo->fd, childStdio, sizeof(childStdio) - 1);
             bool overflow = false;
             {
-                std::lock_guard<std::mutex> lock(stdOutInfo->dataMutex);
+                std::lock_guard<std::mutex> lock(stdInfo->dataMutex);
                 if (readSize >= 0) {
                     // Append exactly the bytes read: child output may contain NUL
                     // bytes, which the +=(const char*) overload would truncate at.
-                    stdOutInfo->stdData.append(childStdout, static_cast<size_t>(readSize));
+                    stdInfo->stdData.append(childStdio, static_cast<size_t>(readSize));
                 }
-                overflow = stdOutInfo->stdData.size() > static_cast<size_t>(stdOutInfo->maxBuffSize) &&
-                           stdOutInfo->isNeedRun->load(std::memory_order_acquire);
+                overflow = stdInfo->stdData.size() > static_cast<size_t>(stdInfo->maxBuffSize) &&
+                           stdInfo->isNeedRun->load(std::memory_order_acquire);
             }
             if (overflow) {
-                if (!kill(stdOutInfo->pid, SIGKILL)) {
-                    stdOutInfo->isNeedRun->store(false, std::memory_order_release);
-                    std::lock_guard<std::mutex> lock(stdOutInfo->dataMutex);
-                    stdOutInfo->stdData = stdOutInfo->stdData.substr(0, stdOutInfo->maxBuffSize);
+                if (!kill(stdInfo->pid, SIGKILL)) {
+                    stdInfo->isNeedRun->store(false, std::memory_order_release);
+                    std::lock_guard<std::mutex> lock(stdInfo->dataMutex);
+                    stdInfo->stdData = stdInfo->stdData.substr(0, stdInfo->maxBuffSize);
                 } else {
-                    HILOG_ERROR("ChildProcess:: stdOut maxBuff kill signal failed");
+                    HILOG_ERROR("ChildProcess:: stdio maxBuff kill signal failed");
                 }
             }
-            if (memset_s(childStdout, sizeof(childStdout), '\0', MAXSIZE) != EOK) {
+            if (memset_s(childStdio, sizeof(childStdio), '\0', MAXSIZE) != EOK) {
                 HILOG_ERROR("ChildProcess:: getOutput memset_s failed");
                 return;
             }
         }
     }
 
-    void ChildProcess::EndStdOut(napi_env env, napi_status status, void* buffer)
+    void ChildProcess::EndStdioWork(napi_env env, napi_status status, void* buffer)
     {
-        auto stdOutInfo = reinterpret_cast<StdInfo*>(buffer);
-        napi_delete_async_work(env, stdOutInfo->worker);
-        delete stdOutInfo;
-        stdOutInfo = nullptr;
-    }
-
-    void ChildProcess::ReadStdErr(napi_env env, void* data)
-    {
-        auto stdErrInfo = reinterpret_cast<StdInfo*>(data);
-        char childStderr[MAXSIZE] = {0};
-        if (stdErrInfo->isNeedRun == nullptr) {
-            return;
+        auto holder = reinterpret_cast<std::shared_ptr<StdInfo>*>(buffer);
+        // Only the work's reference is dropped here: the output data stays alive
+        // through stdOutInfo_/stdErrInfo_ until the ChildProcess destructor.
+        if (*holder != nullptr && (*holder)->worker != nullptr) {
+            napi_delete_async_work(env, (*holder)->worker);
+            (*holder)->worker = nullptr;
         }
-        while (stdErrInfo->isNeedRun->load(std::memory_order_acquire)) {
-            auto readSize = read(stdErrInfo->fd, childStderr, sizeof(childStderr) - 1);
-            bool overflow = false;
-            {
-                std::lock_guard<std::mutex> lock(stdErrInfo->dataMutex);
-                if (readSize >= 0) {
-                    // Append exactly the bytes read: child output may contain NUL
-                    // bytes, which the +=(const char*) overload would truncate at.
-                    stdErrInfo->stdData.append(childStderr, static_cast<size_t>(readSize));
-                }
-                overflow = stdErrInfo->stdData.size() > static_cast<size_t>(stdErrInfo->maxBuffSize) &&
-                           stdErrInfo->isNeedRun->load(std::memory_order_acquire);
-            }
-            if (overflow) {
-                if (!kill(stdErrInfo->pid, SIGKILL)) {
-                    stdErrInfo->isNeedRun->store(false, std::memory_order_release);
-                    std::lock_guard<std::mutex> lock(stdErrInfo->dataMutex);
-                    stdErrInfo->stdData = stdErrInfo->stdData.substr(0, stdErrInfo->maxBuffSize);
-                } else {
-                    HILOG_ERROR("ChildProcess:: stdErr maxBuff kill signal failed");
-                }
-            }
-            if (memset_s(childStderr, sizeof(childStderr), '\0', MAXSIZE) != EOK) {
-                HILOG_ERROR("ChildProcess:: getOutput memset_s failed");
-                return;
-            }
-        }
-    }
-
-    void ChildProcess::EndStdErr(napi_env env, napi_status status, void* buffer)
-    {
-        auto stdErrInfo = reinterpret_cast<StdInfo*>(buffer);
-        napi_delete_async_work(env, stdErrInfo->worker);
-        delete stdErrInfo;
-        stdErrInfo = nullptr;
+        delete holder;
     }
 
     int ChildProcess::GetValidSignal(napi_env env, const napi_value signo)
@@ -486,7 +449,7 @@ namespace OHOS::JsSysModule::Process {
     void ChildProcess::TimeoutListener(napi_env env, void* data)
     {
         std::vector<int32_t> signalType = {SIGINT, SIGQUIT, SIGKILL, SIGTERM};
-        auto temp = reinterpret_cast<OptionsInfo*>(data);
+        auto temp = (*(reinterpret_cast<std::shared_ptr<OptionsInfo>*>(data))).get();
         int32_t timeout = temp->timeout * TIME_EXCHANGE;
         if (timeout <= 0) {
             return;
@@ -507,11 +470,7 @@ namespace OHOS::JsSysModule::Process {
     void ChildProcess::InitOptionsInfo(napi_env env, napi_value options)
     {
         std::vector<std::string> keyStr = {"timeout", "killSignal", "maxBuffer"};
-        optionsInfo_ = new OptionsInfo();
-        if (optionsInfo_ == nullptr) {
-            HILOG_ERROR("ChildProcess:: memory allocation failed, optionsInfo_ is nullptr");
-            return;
-        }
+        optionsInfo_ = std::make_shared<OptionsInfo>();
         size_t size = keyStr.size();
         for (size_t i = 0; i < size; i++) {
             napi_status status = napi_ok;
@@ -575,11 +534,5 @@ namespace OHOS::JsSysModule::Process {
             waitpid(pid_, &status, 0);
         }
         isNeedRun_->store(false, std::memory_order_release);
-        // optionsInfo_ is non-null only when Spawn failed before creating the
-        // timeout async work (pipe/fork failure); in that case no one else owns
-        // it and the destructor must free it. On the normal path Spawn already
-        // transferred the ownership to the timeout work and nulled the member.
-        delete optionsInfo_;
-        optionsInfo_ = nullptr;
     }
 } // namespace OHOS::JsSysModule::Process

@@ -63,6 +63,9 @@ static int g_injectMemcallFail = 0;
 static int g_trackWorkHandles = 0;
 static std::vector<void*> g_pendingWorkHandles;
 static pid_t g_injectKillFailPid = 0;
+static int g_injectStdioDataOrdinal = 0;
+static void* g_injectStdioDataOverride = nullptr;
+static int g_injectMemsetFail = 0;
 static std::vector<int> g_fillFds;
 static rlim_t g_originalNoFileLimit = 0;
 
@@ -84,6 +87,12 @@ extern "C" napi_status napi_create_async_work(napi_env env, napi_value asyncReso
         g_injectCreateAsyncWorkOrdinal--;
         if (g_injectCreateAsyncWorkOrdinal == 0) {
             return napi_generic_failure;
+        }
+    }
+    if (g_injectStdioDataOrdinal > 0) {
+        g_injectStdioDataOrdinal--;
+        if (g_injectStdioDataOrdinal == 0 && g_injectStdioDataOverride != nullptr) {
+            data = g_injectStdioDataOverride;
         }
     }
     using Fn = napi_status (*)(napi_env, napi_value, napi_value, napi_async_execute_callback,
@@ -158,6 +167,20 @@ extern "C" errno_t memcpy_s(void* dest, size_t destMax, const void* src, size_t 
         return EINVAL;
     }
     return real(dest, destMax, src, count);
+}
+
+extern "C" errno_t memset_s(void* dest, size_t destMax, int c, size_t count)
+{
+    if (g_injectMemsetFail != 0 && c == 0 && count == destMax && count == 1024) { // 1024: reader buffer
+        g_injectMemsetFail = 0;
+        return EINVAL;
+    }
+    using Fn = errno_t (*)(void*, size_t, int, size_t);
+    Fn real = RealSymbol<Fn>("memset_s");
+    if (real == nullptr) {
+        return EINVAL;
+    }
+    return real(dest, destMax, c, count);
 }
 
 extern "C" int Kill(pid_t pid, int sig) __asm__ ("kill");
@@ -1311,6 +1334,41 @@ static int32_t ChildInt32Value(napi_env env, napi_value value)
     return result;
 }
 
+static std::vector<uint8_t> g_capturedOutput;
+
+static napi_value CaptureOutputValue(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    napi_typedarray_type type = napi_uint8_array;
+    size_t length = 0;
+    void* data = nullptr;
+    if (argc > 0 && args[0] != nullptr &&
+        napi_get_typedarray_info(env, args[0], &type, &length, &data, nullptr, nullptr) == napi_ok &&
+        type == napi_uint8_array && data != nullptr) {
+        g_capturedOutput.assign(static_cast<uint8_t*>(data), static_cast<uint8_t*>(data) + length);
+    }
+    napi_value undefined = nullptr;
+    napi_get_undefined(env, &undefined);
+    return undefined;
+}
+
+static void CapturePromiseBytes(napi_env env, napi_value promise, std::vector<uint8_t>& out)
+{
+    g_capturedOutput.clear();
+    napi_value thenFn = nullptr;
+    napi_value capture = nullptr;
+    ASSERT_CHECK_CALL(napi_get_named_property(env, promise, "then", &thenFn));
+    ASSERT_CHECK_CALL(napi_create_function(env, "CaptureOutputValue", NAPI_AUTO_LENGTH,
+        CaptureOutputValue, nullptr, &capture));
+    napi_microtask_scope scope = nullptr;
+    ASSERT_CHECK_CALL(napi_open_microtask_scope(env, &scope));
+    ASSERT_CHECK_CALL(napi_call_function(env, promise, thenFn, 1, &capture, nullptr));
+    ASSERT_CHECK_CALL(napi_close_microtask_scope(env, scope));
+    out = g_capturedOutput;
+}
+
 /**
  * @tc.name: ProcessChildPidGuardTest001
  * @tc.desc: Without Spawn every pid_ guard branch is taken: Getpid/Wait return undefined,
@@ -1615,6 +1673,98 @@ HWTEST_F(NativeEngineTest, ProcessChildOutputNulTest001, testing::ext::TestSize.
 }
 
 /**
+ * @tc.name: ProcessChildOutputNulBytesTest001
+ * @tc.desc: Binary output with embedded NUL bytes: the resolved Uint8Array keeps every
+ *           byte read from the pipe instead of truncating at the first NUL.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildOutputNulBytesTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, MakeCmd(env,
+        "printf 'A\\0B'"), nullptr);
+    childprocess->Wait(env);
+    usleep(100000); // 100000: 100 ms, let the reader threads finish appending
+    napi_value output = childprocess->GetOutput(env);
+    bool isPromise = false;
+    napi_is_promise(env, output, &isPromise);
+    ASSERT_TRUE(isPromise);
+    std::vector<uint8_t> bytes;
+    CapturePromiseBytes(env, output, bytes);
+    const uint8_t expected[] = {0x41, 0x00, 0x42, 0x00};
+    ASSERT_EQ(bytes.size(), sizeof(expected));
+    for (size_t i = 0; i < sizeof(expected); i++) {
+        ASSERT_EQ(bytes[i], expected[i]);
+    }
+    delete childprocess;
+}
+
+/**
+ * @tc.name: ProcessChildOutputAfterCompleteTest001
+ * @tc.desc: After the stdio reader works complete (EndStdioWork drops their references),
+ *           getOutput/getErrorOutput still return the retained data instead of touching
+ *           freed StdInfo (use-after-free regression).
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildOutputAfterCompleteTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, MakeCmd(env,
+        "echo aftercomplete"), nullptr);
+    childprocess->Wait(env);
+    for (int i = 0; i < 3; i++) { // 3: drain the reader complete callbacks
+        usleep(50000); // 50000: 50 ms
+        engine_->Loop(LOOP_NOWAIT);
+    }
+    napi_value output = childprocess->GetOutput(env);
+    bool isPromise = false;
+    napi_is_promise(env, output, &isPromise);
+    ASSERT_TRUE(isPromise);
+    std::vector<uint8_t> bytes;
+    CapturePromiseBytes(env, output, bytes);
+    std::string expected = "aftercomplete\n";
+    ASSERT_EQ(bytes.size(), expected.size() + 1);
+    for (size_t i = 0; i < expected.size(); i++) {
+        ASSERT_EQ(bytes[i], static_cast<uint8_t>(expected[i]));
+    }
+    napi_value errorOutput = childprocess->GetErrorOutput(env);
+    bool isErrPromise = false;
+    napi_is_promise(env, errorOutput, &isErrPromise);
+    ASSERT_TRUE(isErrPromise);
+    std::vector<uint8_t> errBytes;
+    CapturePromiseBytes(env, errorOutput, errBytes);
+    ASSERT_EQ(errBytes.size(), 1); // 1: empty stderr plus the trailing NUL
+    ASSERT_EQ(errBytes[0], 0);
+    delete childprocess;
+}
+
+/**
+ * @tc.name: ProcessChildMaxBufferNulTest001
+ * @tc.desc: NUL bytes count toward maxBuffer: zero-filled output exceeding maxBuffer is
+ *           truncated to maxBuffer bytes plus the trailing NUL of the Uint8Array.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildMaxBufferNulTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    napi_value options = nullptr;
+    MakeChildOptions(env, -1, 0, 8, options); // timeout absent, maxBuffer 8
+    OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, MakeCmd(env,
+        "dd if=/dev/zero bs=1024 count=4096"), options);
+    childprocess->Wait(env);
+    ASSERT_EQ(ChildInt32Value(env, childprocess->GetExitCode(env)), SIGKILL);
+    usleep(100000); // 100000: 100 ms, let the reader finish the truncation
+    napi_value output = childprocess->GetOutput(env);
+    std::vector<uint8_t> bytes;
+    CapturePromiseBytes(env, output, bytes);
+    ASSERT_EQ(bytes.size(), 9); // 9: maxBuffer 8 plus the trailing NUL
+    for (size_t i = 0; i < bytes.size(); i++) {
+        ASSERT_EQ(bytes[i], 0);
+    }
+    delete childprocess;
+}
+
+/**
  * @tc.name: ProcessChildTimeoutWorkCreateFailTest001
  * @tc.desc: Spawn creates the two reader works first, then fails the
  *           timeout work creation, so the else branch runs and optionsInfo_ keeps ownership.
@@ -1639,7 +1789,8 @@ HWTEST_F(NativeEngineTest, ProcessChildTimeoutWorkCreateFailTest001, testing::ex
 
 /**
  * @tc.name: ProcessChildGetOutputMemFailTest001
- * @tc.desc: Memcpy_s fails inside GetOutput, the error branch returns undefined after deleting the async work.
+ * @tc.desc: Memcpy_s fails inside GetOutput, the error branch returns undefined and leaves
+ *           the reader work to its complete callback.
  * @tc.type: FUNC
  */
 HWTEST_F(NativeEngineTest, ProcessChildGetOutputMemFailTest001, testing::ext::TestSize.Level0)
@@ -1648,7 +1799,6 @@ HWTEST_F(NativeEngineTest, ProcessChildGetOutputMemFailTest001, testing::ext::Te
     OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, MakeCmd(env,
         "echo branchfail"), nullptr);
     usleep(300000); // 300000: 300 ms
-    g_trackWorkHandles = 1;
     g_injectMemcallFail = 1;
     napi_value failedOutput = childprocess->GetOutput(env);
     ASSERT_CHECK_VALUE_TYPE(env, failedOutput, napi_undefined);
@@ -1658,7 +1808,8 @@ HWTEST_F(NativeEngineTest, ProcessChildGetOutputMemFailTest001, testing::ext::Te
 
 /**
  * @tc.name: ProcessChildGetErrorOutputMemFailTest001
- * @tc.desc: Memcpy_s fails inside GetErrorOutput, the error branch returns undefined after deleting the async work.
+ * @tc.desc: Memcpy_s fails inside GetErrorOutput, the error branch returns undefined and
+ *           leaves the reader work to its complete callback.
  * @tc.type: FUNC
  */
 HWTEST_F(NativeEngineTest, ProcessChildGetErrorOutputMemFailTest001, testing::ext::TestSize.Level0)
@@ -1667,7 +1818,6 @@ HWTEST_F(NativeEngineTest, ProcessChildGetErrorOutputMemFailTest001, testing::ex
     OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, MakeCmd(env,
         "echo branchfail >&2"), nullptr);
     usleep(300000); // 300000: 300 ms
-    g_trackWorkHandles = 1;
     g_injectMemcallFail = 1;
     napi_value failedError = childprocess->GetErrorOutput(env);
     ASSERT_CHECK_VALUE_TYPE(env, failedError, napi_undefined);
@@ -1714,7 +1864,10 @@ HWTEST_F(NativeEngineTest, ProcessChildGetErrorOutputArraybufferFailTest001, tes
 /**
  * @tc.name: ProcessChildTimeoutWorkQueueFailTest001
  * @tc.desc: The timeout work was created (worker != nullptr), the queue call fails, so
- *           the else branch deletes the work and optionsInfo_ keeps ownership.
+ *           the else branch deletes the work and optionsInfo_ keeps ownership. The
+ *           injection covers only failures reported by the top-level
+ *           napi_queue_async_work_with_qos API; the dependency layer still returns
+ *           napi_ok when QueueWithQos fails internally.
  * @tc.type: FUNC
  */
 HWTEST_F(NativeEngineTest, ProcessChildTimeoutWorkQueueFailTest001, testing::ext::TestSize.Level0)
@@ -1810,5 +1963,108 @@ HWTEST_F(NativeEngineTest, ProcessChildCloseKillFailTest001, testing::ext::TestS
     childprocess->Close();
     childprocess->Wait(env);
     ASSERT_EQ(ChildInt32Value(env, childprocess->GetExitCode(env)), SIGKILL);
+    delete childprocess;
+}
+/**
+ * @tc.name: ProcessChildExecFailTest001
+ * @tc.desc: A command longer than MAX_ARG_STRLEN makes execl fail in the forked child,
+ *           so the child exits with 127 without producing any output.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildExecFailTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    std::string hugeCmd(200000, 'a'); // 200000: exceeds MAX_ARG_STRLEN, execl fails with E2BIG
+    OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, MakeCmd(env, hugeCmd),
+        nullptr);
+    childprocess->Wait(env);
+    ASSERT_EQ(ChildInt32Value(env, childprocess->GetExitCode(env)), 0);
+    delete childprocess;
+}
+
+/**
+ * @tc.name: ProcessChildStdioWorkQueueFailTest001
+ * @tc.desc: The stdout reader work is created but fails to be queued, so the failure
+ *           branch deletes the work handle and drops the holder.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildStdioWorkQueueFailTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    g_trackWorkHandles = 1;
+    g_injectQueueWorkQosOrdinal = 1; // 1: the stdout reader queue fails
+    OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, MakeCmd(env, "echo hi"),
+        nullptr);
+    g_trackWorkHandles = 0;
+    childprocess->Wait(env);
+    ASSERT_EQ(ChildInt32Value(env, childprocess->GetExitCode(env)), 0);
+    delete childprocess;
+}
+
+/**
+ * @tc.name: ProcessChildStdioMaxBufferKillFailTest001
+ * @tc.desc: The first overflow kill of the reader fails, the error branch is taken and the
+ *           retry kills the exited child, so the reader loop still terminates.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildStdioMaxBufferKillFailTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    napi_value options = nullptr;
+    MakeChildOptions(env, -1, 0, 8, options); // 8: maxBuffer smaller than the printf output
+    OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, MakeCmd(env,
+        "sleep 1; printf 'aaaaaaaaaaaaaaaaaaaa'"), options);
+    int32_t pid = ChildPidToInt(env, childprocess->Getpid(env));
+    ASSERT_GT(pid, 0);
+    g_injectKillFailPid = pid; // the first overflow kill fails, the retry on the gone child succeeds
+    childprocess->Wait(env);
+    ASSERT_EQ(ChildInt32Value(env, childprocess->GetExitCode(env)), 0);
+    delete childprocess;
+}
+
+/**
+ * @tc.name: ProcessChildStdioNullFlagTest001
+ * @tc.desc: The stdout reader runs with a foreign StdInfo whose isNeedRun is null, so
+ *           ReadStdData returns before the read loop.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildStdioNullFlagTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    using OHOS::JsSysModule::Process::StdInfo;
+    // The box is handed to the async work as void* data and deleted by its complete
+    // callback, so it needs a transferable owning handle: make_shared would die with
+    // the local holder and cannot be deleted by the callback.
+    auto holder = std::make_unique<std::shared_ptr<StdInfo>>(std::make_shared<StdInfo>()); // null flag
+    g_injectStdioDataOverride = holder.get();
+    g_injectStdioDataOrdinal = 1; // 1: the stdout reader work runs with the foreign data
+    OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, MakeCmd(env, "echo hi"),
+        nullptr);
+    if (g_injectStdioDataOrdinal != 0) { // injection not consumed: RAII frees the box
+        g_injectStdioDataOrdinal = 0;
+    } else {
+        // The reader work took the box: EndStdioWork deletes it on completion.
+        holder.release();
+    }
+    g_injectStdioDataOverride = nullptr;
+    childprocess->Wait(env);
+    ASSERT_EQ(ChildInt32Value(env, childprocess->GetExitCode(env)), 0);
+    delete childprocess;
+}
+
+/**
+ * @tc.name: ProcessChildStdioMemsetFailTest001
+ * @tc.desc: memset_s fails while zeroing the reader buffer, so the reader thread returns
+ *           after the first chunk was appended.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildStdioMemsetFailTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    g_injectMemsetFail = 1;
+    OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, MakeCmd(env, "echo hi"),
+        nullptr);
+    childprocess->Wait(env);
+    ASSERT_EQ(ChildInt32Value(env, childprocess->GetExitCode(env)), 0);
     delete childprocess;
 }
