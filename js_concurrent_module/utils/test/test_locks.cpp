@@ -169,6 +169,13 @@ public:
         return AsyncLockManager::FindAsyncLockUnsafe(ident);
     }
 
+    static void RegisterNamedLock(const std::string &name)
+    {
+        AsyncLockManager::Request(name);
+    }
+
+    static void RequestDeadEnginePendingLock(bool *secondCalled);
+
     static void Loop(LoopMode mode)
     {
         engine_->Loop(mode);
@@ -1227,4 +1234,178 @@ TEST_F(LocksTest, LockAsyncOptionsSignalObject)
         Loop(LOOP_ONCE);
     }
     ASSERT_TRUE(isCallbackCalled);
+}
+
+void LocksTest::RequestDeadEnginePendingLock(bool *secondCalled)
+{
+    InitializeEngine();
+    {
+        napi_handle_scope scope;
+        napi_open_handle_scope(GetEnv(), &scope);
+        napi_env env {GetEnv()};
+        napi_value lockName;
+        ASSERT_CHECK_CALL(napi_create_string_utf8(env, "deadEngineHandoff", NAPI_AUTO_LENGTH, &lockName));
+        napi_value requestArgs[1] {lockName};
+        napi_value lock;
+        ASSERT_CHECK_CALL(napi_call_function(env, undefined_, asyncLockRequest_, 1, requestArgs, &lock));
+        napi_value lockAsync;
+        ASSERT_CHECK_CALL(napi_get_named_property(env, lock, "lockAsync", &lockAsync));
+        napi_value callback = CreateFunction("deadEngineHandoffSecond", ExclusiveLockSingleCb, secondCalled);
+        napi_value args[1] {callback};
+        napi_value result;
+        ASSERT_CHECK_CALL(napi_call_function(env, lock, lockAsync, 1, args, &result));
+        napi_close_handle_scope(env, scope);
+    }
+    TriggerGC();
+    NativeEngineTestHelper::MarkEngineDead(reinterpret_cast<NativeEngine *>(GetEnv()));
+}
+
+TEST_F(LocksTest, LifecycleDeadEngineHandoffKeepsLockAliveUntilMethodEnd)
+{
+    bool firstCalled = false;
+    bool secondCalled = false;
+    {
+        napi_env env = GetEnv();
+        napi_handle_scope scope;
+        ASSERT_CHECK_CALL(napi_open_handle_scope(env, &scope));
+        napi_value lockName;
+        ASSERT_CHECK_CALL(napi_create_string_utf8(env, "deadEngineHandoff", NAPI_AUTO_LENGTH, &lockName));
+        napi_value requestArgs[1] {lockName};
+        napi_value lock;
+        ASSERT_CHECK_CALL(napi_call_function(env, undefined_, asyncLockRequest_, 1, requestArgs, &lock));
+        napi_value lockAsync;
+        ASSERT_CHECK_CALL(napi_get_named_property(env, lock, "lockAsync", &lockAsync));
+        napi_value callback = CreateFunction("deadEngineHandoffFirst", ExclusiveLockSingleCb, &firstCalled);
+        napi_value args[1] {callback};
+        napi_value result;
+        ASSERT_CHECK_CALL(napi_call_function(env, lock, lockAsync, 1, args, &result));
+        napi_close_handle_scope(env, scope);
+    }
+
+    Latch queued(1);
+    std::thread t([&secondCalled, &queued]() {
+        RequestDeadEnginePendingLock(&secondCalled);
+        queued.count_down();
+    });
+    queued.wait();
+    TriggerGC();
+    for (int i = 0; i < 50 && !firstCalled; i++) { // 50: bounded retries
+        Loop(LOOP_ONCE);
+    }
+    t.join();
+
+    napi_env env = GetEnv();
+    ASSERT_TRUE(firstCalled);
+    ASSERT_FALSE(secondCalled);
+    ASSERT_FALSE(IsNamedLockRegistered(env, asyncLockClass_, "deadEngineHandoff"));
+}
+
+TEST_F(LocksTest, LifecycleProcessPendingLockRequestDeletesUnreferencedLock)
+{
+    napi_env env = GetEnv();
+    const std::string lockName = "locksLifecyclePendingDelete";
+    RegisterNamedLock(lockName);
+    AsyncLockIdentity ident {false, 0, lockName};
+    AsyncLock *registered = FindRegisteredLock(&ident);
+    ASSERT_NE(registered, nullptr);
+    ASSERT_TRUE(IsNamedLockRegistered(env, asyncLockClass_, lockName));
+
+    registered->DecRefCount();
+    registered->ProcessPendingLockRequest(env);
+    EXPECT_FALSE(IsNamedLockRegistered(env, asyncLockClass_, lockName));
+}
+
+static napi_value RejectFlagCb(napi_env env, napi_callback_info info)
+{
+    napi_value undefined;
+    napi_get_undefined(env, &undefined);
+    bool *rejected = nullptr;
+    napi_get_cb_info(env, info, nullptr, nullptr, nullptr, reinterpret_cast<void **>(&rejected));
+    if (rejected != nullptr) {
+        *rejected = true;
+    }
+    return undefined;
+}
+
+TEST_F(LocksTest, TimeoutCallbackRejectsPendingRequestAndHandsOffNext)
+{
+    CallbackData callbackData;
+    bool timedOut = false;
+    bool secondCalled = false;
+    bool thirdCalled = false;
+    napi_env env = GetEnv();
+    napi_value lockName;
+    ASSERT_CHECK_CALL(napi_create_string_utf8(env, "timeoutWinPath", NAPI_AUTO_LENGTH, &lockName));
+    napi_value requestArgs[1] {lockName};
+    napi_value lock;
+    ASSERT_CHECK_CALL(napi_call_function(env, undefined_, asyncLockRequest_, 1, requestArgs, &lock));
+    napi_value lockAsync;
+    ASSERT_CHECK_CALL(napi_get_named_property(env, lock, "lockAsync", &lockAsync));
+    napi_value firstCb = CreateFunction("timeoutWinHolder", AsyncCb, &callbackData);
+    napi_value firstArgs[1] {firstCb};
+    napi_value firstResult;
+    ASSERT_CHECK_CALL(napi_call_function(env, lock, lockAsync, 1, firstArgs, &firstResult));
+    napi_value secondCb = CreateFunction("timeoutWinSecond", ExclusiveLockSingleCb, &secondCalled);
+    napi_value options;
+    ASSERT_CHECK_CALL(napi_new_instance(env, asyncLockOptions_, 0, nullptr, &options));
+    napi_value timeout;
+    ASSERT_CHECK_CALL(napi_create_int32(env, 20, &timeout));  // 20: timeout
+    ASSERT_CHECK_CALL(napi_set_named_property(env, options, "timeout", timeout));
+    size_t argc {3};
+    napi_value args[3] {secondCb, exclusiveMode_, options};
+    napi_value secondResult;
+    ASSERT_CHECK_CALL(napi_call_function(env, lock, lockAsync, argc, args, &secondResult));
+    napi_value thirdCb = CreateFunction("timeoutWinThird", ExclusiveLockSingleCb, &thirdCalled);
+    napi_value thirdArgs[1] {thirdCb};
+    napi_value thirdResult;
+    ASSERT_CHECK_CALL(napi_call_function(env, lock, lockAsync, 1, thirdArgs, &thirdResult));
+    napi_value catchFn;
+    ASSERT_CHECK_CALL(napi_get_named_property(env, secondResult, "catch", &catchFn));
+    napi_value handler = CreateFunction("timeoutWinReject", RejectFlagCb, &timedOut);
+    napi_value ignored;
+    ASSERT_CHECK_CALL(napi_call_function(env, secondResult, catchFn, 1, &handler, &ignored));
+    for (int i = 0; i < 50 && !(timedOut && callbackData.callCount == 1U && thirdCalled); i++) { // 50: bounded retries
+        Loop(LOOP_ONCE);
+    }
+    ASSERT_TRUE(timedOut);
+    ASSERT_EQ(callbackData.callCount, 1U);
+    ASSERT_TRUE(thirdCalled);
+    ASSERT_FALSE(secondCalled);
+}
+
+TEST_F(LocksTest, ForeignRequestTimeoutAndCleanupAreNoOps)
+{
+    napi_env env = GetEnv();
+    const std::string lockName = "locksForeignRequest";
+    RegisterNamedLock(lockName);
+    AsyncLockIdentity ident {false, 0, lockName};
+    AsyncLock *lock = FindRegisteredLock(&ident);
+    ASSERT_NE(lock, nullptr);
+
+    bool cbCalled = false;
+    std::thread t([&lock, &cbCalled]() {
+        LocksTest::InitializeEngine();
+        napi_env env {LocksTest::GetEnv()};
+        napi_value cb = LocksTest::CreateFunction("foreignRequest", ExclusiveLockSingleCb, &cbCalled);
+        napi_ref cbRef;
+        ASSERT_CHECK_CALL(napi_create_reference(env, cb, 1, &cbRef));
+        napi_value promise;
+        napi_deferred deferred;
+        ASSERT_CHECK_CALL(napi_create_promise(env, &deferred, &promise));
+        LockOptions options;
+        options.timeoutMillis = 20; // 20ms one-shot timer
+        // The request is deliberately not queued into any list, so the timeout, the
+        // completion cleanup and the env cleanup must all treat it as unknown.
+        LockRequest *req = new LockRequest(lock, AsyncLockManager::GetCurrentTid(env), env, cbRef,
+            LOCK_MODE_EXCLUSIVE, options, deferred);
+        LocksTest::Sleep();
+        LocksTest::Loop(LOOP_NOWAIT);
+        lock->CleanUpLockRequestOnCompletion(req);
+        LocksTest::DestroyEngine();
+        // req is intentionally leaked: no public path deletes a request that was
+        // never queued, and the env cleanup hook keeps using it as its argument.
+    });
+    t.join();
+    ASSERT_FALSE(cbCalled);
+    ASSERT_TRUE(IsNamedLockRegistered(env, asyncLockClass_, lockName));
 }

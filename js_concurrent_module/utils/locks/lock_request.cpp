@@ -163,26 +163,26 @@ void LockRequest::TimeoutCallback(uv_timer_t *handle)
     std::string error;
     AsyncLockManager::DumpLocksInfoForThread(AsyncLockManager::GetCurrentTid(lockRequest->env_), error);
 
-    // NOTE: both AsyncLock and LockRequest might be deleted here, but at this point we imply that
-    // AsyncLock exists, later on we we will handle the case when it does not
-
     // NOTE:
     // We might have the race with the lock acquirer function here and the request will be
     // already deleted if the race is won by the acquirer. So we should firstly make sure that
     // the race is won by us and then call the request's methods
 
-    if (!lockRequest->lock_->CleanUpLockRequest(lockRequest)) {
+    AsyncLock *lock = lockRequest->lock_;
+    napi_env env = lockRequest->env_;
+    lock->EnterNativeOp();
+    if (!lock->CleanUpLockRequest(lockRequest)) {
+        lock->ExitNativeOp();
         return;
     }
     lockRequest->RemoveEnvCleanupHook();
 
     lockRequest->HandleRequestTimeout(std::move(error));
 
-    AsyncLock *lock = lockRequest->lock_;
-    napi_env env = lockRequest->env_;
     lockRequest->Release();
     delete lockRequest;
     lock->ProcessPendingLockRequest(env);
+    lock->ExitNativeOp();
 }
 
 void LockRequest::HandleRequestTimeout(std::string &&errorMessage)
@@ -219,15 +219,18 @@ void LockRequest::EnvCleanup(void *arg)
 {
     LockRequest *lockRequest = static_cast<LockRequest *>(arg);
     lockRequest->envIsInvalid_ = true;
-    if (!lockRequest->lock_->CleanUpLockRequest(lockRequest)) {
+    AsyncLock *lock = lockRequest->lock_;
+    napi_env env = lockRequest->env_;
+    lock->EnterNativeOp();
+    if (!lock->CleanUpLockRequest(lockRequest)) {
+        lock->ExitNativeOp();
         return;
     }
 
-    AsyncLock *lock = lockRequest->lock_;
-    napi_env env = lockRequest->env_;
     lockRequest->Release();
     delete lockRequest;
     lock->ProcessPendingLockRequest(env);
+    lock->ExitNativeOp();
 }
 
 void LockRequest::InitTimer()

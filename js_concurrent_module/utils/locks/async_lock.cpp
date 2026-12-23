@@ -60,10 +60,13 @@ napi_value AsyncLock::LockAsync(napi_env env, napi_ref cb, LockMode mode, const 
 
 void AsyncLock::CleanUpLockRequestOnCompletion(LockRequest* lockRequest)
 {
+    EnterNativeOp();
     std::unique_lock<std::mutex> lock(asyncLockMutex_);
     auto it = std::find(heldList_.begin(), heldList_.end(), lockRequest);
     if (it == heldList_.end()) {
         HILOG_FATAL("Lock is not found");
+        lock.unlock();
+        ExitNativeOp();
         return;
     }
     heldList_.erase(it);
@@ -74,15 +77,11 @@ void AsyncLock::CleanUpLockRequestOnCompletion(LockRequest* lockRequest)
     }
     napi_env env = lockRequest->GetEnv();
     delete lockRequest;
-    if (pendingList_.empty()) {
-        if (refCount_ == 0 && heldList_.empty()) {
-            AsyncLockIdentity ident = GetIdentity();
-            lock.unlock();
-            AsyncLockManager::CheckAndRemoveLock(ident, this);
-        }
-        return;
+    if (!pendingList_.empty()) {
+        ProcessPendingLockRequestUnsafe(env);
     }
-    ProcessPendingLockRequestUnsafe(env);
+    lock.unlock();
+    ExitNativeOp();
 }
 
 bool AsyncLock::CleanUpLockRequest(LockRequest *lockRequest)
@@ -114,16 +113,14 @@ void AsyncLock::ProcessLockRequest(napi_env env, LockRequest *lockRequest)
 
 void AsyncLock::ProcessPendingLockRequest(napi_env env, LockRequest* syncLockRequest)
 {
-    std::unique_lock<std::mutex> lock(asyncLockMutex_);
-    if (pendingList_.empty()) {
-        if (refCount_ == 0 && heldList_.empty()) {
-            AsyncLockIdentity ident = GetIdentity();
-            lock.unlock();
-            AsyncLockManager::CheckAndRemoveLock(ident, this);
+    EnterNativeOp();
+    {
+        std::unique_lock<std::mutex> lock(asyncLockMutex_);
+        if (!pendingList_.empty()) {
+            ProcessPendingLockRequestUnsafe(env, syncLockRequest);
         }
-        return;
     }
-    ProcessPendingLockRequestUnsafe(env, syncLockRequest);
+    ExitNativeOp();
 }
 
 void AsyncLock::ProcessPendingLockRequestUnsafe(napi_env env, LockRequest *syncLockRequest)
@@ -231,7 +228,27 @@ napi_value AsyncLock::CreateLockInfo(napi_env env, const LockRequest *rq)
 bool AsyncLock::IsReadyForDeletion()
 {
     std::unique_lock<std::mutex> lock(asyncLockMutex_);
-    return refCount_ == 0 && pendingList_.empty() && heldList_.empty();
+    return ReadyForDeletionUnsafe();
+}
+
+void AsyncLock::EnterNativeOp()
+{
+    std::unique_lock<std::mutex> lock(asyncLockMutex_);
+    ++inflightOps_;
+}
+
+void AsyncLock::ExitNativeOp()
+{
+    AsyncLockIdentity ident;
+    {
+        std::unique_lock<std::mutex> lock(asyncLockMutex_);
+        --inflightOps_;
+        if (!ReadyForDeletionUnsafe()) {
+            return;
+        }
+        ident = GetIdentity();
+    }
+    AsyncLockManager::CheckAndRemoveLock(ident, this);
 }
 
 uint32_t AsyncLock::IncRefCount()
