@@ -318,9 +318,6 @@ class URLUtil {
     if (arguments.length !== 1) {
       throwURLParamError(`Parameter error. Incorrect parameter count. Expected: 1, Actual: ${arguments.length}`);
     }
-    if (urlParams === null || urlParams === undefined) {
-      throwURLParamError('Parameter error. Param[0] is required, cannot be null or undefined');
-    }
     if (!(urlParams instanceof URLParams)) {
       throwURLParamError(`Parameter error. Param[0] type mismatch. Expected: URLParams, Actual: ${typeof urlParams}`);
     }
