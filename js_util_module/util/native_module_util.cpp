@@ -22,6 +22,7 @@
 #include "commonlibrary/ets_utils/js_util_module/util/native_module_util.h"
 
 #include "securec.h"
+#include "tools/ets_error.h"
 #include "tools/log.h"
 
 #include "jni_helper.h"
@@ -45,6 +46,7 @@ namespace OHOS::Util {
     static constexpr double MIN_THRESHOLD = 70.0;
     static constexpr double MAX_THRESHOLD = 95.0;
     static constexpr double THRESHOLD_DIVISOR = 100.0;
+    static constexpr int32_t RANGE_ERROR_CODE = 10200001; // 10200001: the parameter value is out of range
 
     static const napi_type_tag textDecoderTypeTag = {
         0x558ace4b8a124838,  // lower
@@ -142,11 +144,10 @@ namespace OHOS::Util {
         return str;
     }
 
-    static napi_value ThrowError(napi_env env, const char* errMessage)
+    static napi_value ThrowError(napi_env env, uint32_t errCode, const char* errMessage)
     {
         napi_value utilError = nullptr;
         napi_value code = nullptr;
-        uint32_t errCode = 401;
         napi_create_uint32(env, errCode, &code);
         napi_value name = nullptr;
         std::string errName = "BusinessError";
@@ -158,6 +159,11 @@ namespace OHOS::Util {
         napi_set_named_property(env, utilError, "name", name);
         napi_throw(env, utilError);
         return nullptr;
+    }
+
+    static napi_value ThrowError(napi_env env, const char* errMessage)
+    {
+        return ThrowError(env, static_cast<uint32_t>(OHOS::Tools::TYPE_ERROR_CODE), errMessage);
     }
 
     static napi_value FormatString(napi_env env, std::string &str)
@@ -2221,13 +2227,15 @@ namespace OHOS::Util {
             napi_valuetype valuetype;
             NAPI_CALL(env, napi_typeof(env, args[0], &valuetype));
             if (valuetype != napi_number) {
+                HILOG_ERROR("HintGC:: input parameter must be of type UrgencyLevel.");
                 return ThrowError(env,
                     "Parameter error. Param[0] type mismatch. Expected: number, Actual: mismatched type. "
                     "hintGC: input parameter must be of type UrgencyLevel.");
             }
             NAPI_CALL(env, napi_get_value_int32(env, args[0], &urgencyLevel));
             if (urgencyLevel < 0 || urgencyLevel > 2) { // 2: max urgency level
-                return ThrowError(env,
+                HILOG_ERROR("HintGC:: urgencyLevel must be UrgencyLevel.LOW(0), MEDIUM(1) or HIGH(2).");
+                return ThrowError(env, RANGE_ERROR_CODE,
                     "Parameter error. Param[0] type mismatch. "
                     "Expected: UrgencyLevel.LOW(0), MEDIUM(1) or HIGH(2), Actual: mismatched value. "
                     "hintGC: urgencyLevel must be UrgencyLevel.LOW(0), MEDIUM(1) or HIGH(2).");
