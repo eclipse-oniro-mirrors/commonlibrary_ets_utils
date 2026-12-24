@@ -26,6 +26,7 @@
 | `base_sdk/` | BusinessError 定义 + Kit 注册与静态/动态分发 | 🔴 全仓公共错误契约与 Kit 注册链路，变更影响所有模块 |
 | `js_concurrent_module/common/helper/` | 并发模块共享辅助层（NAPI/错误/栈回溯等 12 个头文件） | 🔴 TaskPool、Worker、Utils、Timer、Console 共同编译引用，改坏即全局故障 |
 | `tools/` | 全仓共享工具头（`ets_error.h`、`log.h`、`common_helper.h`、`security_fault_reporter.h`） | 🔴 全仓引用，HILOG 宏与错误码格式是硬契约 |
+| `js_api_module/xml/test/test_xml_sax.{cpp,h}` | XML SAX 异步生命周期测试与共享夹具 | 🟢 单元测试 |
 | `js_api_module/` | 标准 API：buffer、fastbuffer、uri、url、convertxml、xml | 🟡 公共 API 实现层，签名变更必须走兼容性评估 |
 | `js_concurrent_module/` | 并发：taskpool、worker、utils（locks/ASON/条件变量） | 🟡 并发调度与线程安全核心，影响全局稳定性 |
 | `js_sys_module/` | 系统：console、process、timer、dfx（含 Inner Kit 头文件） | 🟡 `sys_timer.h`、`console.h`/`log.h` 为 Inner Kit，下游消费 |

@@ -17,6 +17,10 @@
 - **禁止** Buffer 模块中引入网络 I/O 或文件系统 I/O
 - **禁止** 修改 Buffer API 的已有签名（Node.js 兼容性要求）
 
+### XML SAX 测试
+
+`js_api_module/xml/test/test_xml_sax.cpp` 覆盖异步工作结算、取消和引用释放，`test_xml_sax.h` 提供共享夹具。NAPI 故障注入只链接到 `test_xml_unittest`。
+
 ### XML 禁止
 
 - **禁止** 绕过 libxml2 使用自定义 XML 解析器
