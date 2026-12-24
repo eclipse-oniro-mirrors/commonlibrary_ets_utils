@@ -31,7 +31,7 @@ ConditionVariable::ConditionVariable()
     IncreaseRefCount();
 }
 
-ConditionVariable::ConditionVariable(const std::string &name) : name_(name)
+ConditionVariable::ConditionVariable(const std::string &name) : name_(name), isNamed_(true)
 {
     IncreaseRefCount();
 }
@@ -65,31 +65,37 @@ ConditionVariable *ConditionVariable::GetCondition(const std::string &name)
 
 void ConditionVariable::TryRemoveCondition()
 {
+    if (!isNamed_) {
+        bool shouldDelete = false;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            --refCount_;
+            if (refCount_ == 0) {
+                shouldDelete = true;
+            }
+        }
+        if (shouldDelete) {
+            delete this;
+        }
+        return;
+    }
+
     bool shouldDelete = false;
     {
+        std::lock_guard<std::mutex> mapLock(mapMtx_);
         std::lock_guard<std::mutex> lock(mtx_);
         --refCount_;
-        if (refCount_ != 0) {
-            return;
-        }
-        if (name_.empty()) {
+        if (refCount_ == 0) {
+            auto it = condMap_.find(name_);
+            if (it != condMap_.end() && it->second == this) {
+                condMap_.erase(it);
+            }
             shouldDelete = true;
         }
     }
     if (shouldDelete) {
         delete this;
-        return;
     }
-
-    {
-        std::lock_guard<std::mutex> mapLock(mapMtx_);
-        std::lock_guard<std::mutex> lock(mtx_);
-        if (refCount_ != 0 || condMap_.find(name_) == condMap_.end()) {
-            return;
-        }
-        condMap_.erase(name_);
-    }
-    delete this;
 }
 
 void ConditionVariable::AddTask(napi_env env, napi_deferred deferred, uint64_t timeout)

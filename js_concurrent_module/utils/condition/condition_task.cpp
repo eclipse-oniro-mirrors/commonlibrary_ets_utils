@@ -114,7 +114,8 @@ void ConditionTask::CloseTimer()
     if (timer_ == nullptr) {
         return;
     }
-    uv_close(reinterpret_cast<uv_handle_t *>(timer_), [](uv_handle_t *handle) { delete handle; });
+    uv_close(reinterpret_cast<uv_handle_t *>(timer_),
+             [](uv_handle_t *handle) { delete reinterpret_cast<uv_timer_t *>(handle); });
 }
 
 void ConditionTask::AddEnvCleanupHook()

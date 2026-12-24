@@ -9715,3 +9715,77 @@ HWTEST_F(NativeEngineTest, TaskpoolTest434, testing::ext::TestSize.Level0)
     taskManager.RemoveTask(task->taskId_);
     delete task;
 }
+
+/**
+ * @tc.name: TaskpoolTest448
+ * @tc.desc: A canceled task fails the immediate WAITING transition: the reject
+ *           and trigger-waiting fallback runs without enqueueing the task.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, TaskpoolTest448, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    ASSERT_TRUE(NativeEngineTest::AsyncExecuteTaskImmediatelyCanceledSkips(env));
+}
+
+/**
+ * @tc.name: TaskpoolTest449
+ * @tc.desc: TriggerWaitingTask pops a canceled task, skips its WAITING
+ *           transition and rejects it afterwards.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, TaskpoolTest449, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    ASSERT_TRUE(NativeEngineTest::AsyncTriggerWaitingTaskSkipsCanceled(env));
+}
+
+/**
+ * @tc.name: TaskpoolTest450
+ * @tc.desc: TriggerTask dispatches the front task: currentTaskId is taken and
+ *           the task enters the WAITING state.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, TaskpoolTest450, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    ASSERT_TRUE(NativeEngineTest::SeqRunnerTriggerTaskDispatchesFront(env));
+}
+
+/**
+ * @tc.name: TaskpoolTest451
+ * @tc.desc: GetSerializeResult releases the already-serialized function data
+ *           when the arguments serialization fails and reports the error.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, TaskpoolTest451, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    ExceptionScope scope(env);
+    ASSERT_TRUE(NativeEngineTest::GetSerializeResultReleasesFuncOnArgsFail(env));
+}
+
+/**
+ * @tc.name: TaskpoolTest452
+ * @tc.desc: A never-started TaskManager tears its null loop state down from the
+ *           destructing thread; a joinable manager thread is joined first.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, TaskpoolTest452, testing::ext::TestSize.Level0)
+{
+    ASSERT_TRUE(NativeEngineTest::TaskManagerDestructorTeardownBranches());
+}
+
+/**
+ * @tc.name: TaskpoolTest453
+ * @tc.desc: TryTriggerExpand refuses to dispatch while stopping, and the stop
+ *           callback body clears the handle-initialized state.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, TaskpoolTest453, testing::ext::TestSize.Level0)
+{
+    ASSERT_TRUE(NativeEngineTest::TryTriggerExpandStoppingAndStopLoopBody());
+}

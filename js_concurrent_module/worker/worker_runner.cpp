@@ -39,6 +39,9 @@ void WorkerRunner::Run() const
 
 bool WorkerRunner::Execute()
 {
+    if (workerInnerRunner_ != nullptr) {
+        return true;
+    }
     workerInnerRunner_ = new WorkerInnerRunner(this);
     return workerInnerRunner_->Start();
 }

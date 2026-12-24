@@ -16,13 +16,14 @@
 #ifndef JS_CONCURRENT_MODULE_WORKER_THREAD_H
 #define JS_CONCURRENT_MODULE_WORKER_THREAD_H
 
+#include <mutex>
 #include <uv.h>
 
 namespace Commonlibrary::Concurrent::WorkerModule {
 class Thread {
 public:
     Thread();
-    virtual ~Thread() = default;
+    virtual ~Thread();
     bool Start();
     virtual void Run() = 0;
 
@@ -32,7 +33,11 @@ public:
     }
 
 protected:
+    void JoinOrDetach();
+
+    std::mutex startMutex_;
     uv_thread_t tId_ {0};
+    bool started_ {false};
 };
 }  // namespace Commonlibrary::Concurrent::WorkerModule
 

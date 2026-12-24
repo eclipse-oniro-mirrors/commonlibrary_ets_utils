@@ -48,6 +48,7 @@ private:
     void DecreaseRefCount();
 
     std::string name_ {};
+    bool isNamed_ {false};
     std::deque<ConditionTask *> tasks_;
     uint32_t refCount_ {0};
     std::mutex mtx_;

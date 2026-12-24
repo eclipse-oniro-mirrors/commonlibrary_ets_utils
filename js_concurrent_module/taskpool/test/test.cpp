@@ -1443,4 +1443,120 @@ bool NativeEngineTest::StopTaskManagerLoop()
     }
     return false;
 }
+
+static Task* CreateStateTask(napi_env env, TaskType type, ExecuteState state)
+{
+    napi_value thisValue = NapiHelper::CreateObject(env);
+    napi_value func = nullptr;
+    napi_create_string_utf8(env, "testFunc", NAPI_AUTO_LENGTH, &func);
+    napi_value taskName = NapiHelper::CreateEmptyString(env);
+    napi_value args[1] = {nullptr};
+    Task* task = Task::GenerateTask(env, thisValue, func, taskName, args, 0);
+    if (task == nullptr) {
+        return nullptr;
+    }
+    task->UpdateTaskType(type);
+    task->taskState_ = state;
+    TaskManager::GetInstance().RemoveTask(task->taskId_);
+    napi_wrap(env, thisValue, task, [](napi_env environment, void* data, void* hint) {
+        delete reinterpret_cast<Task*>(data);
+    }, nullptr, nullptr);
+    return task;
+}
+
+static napi_value SerializeNoopCb(napi_env env, napi_callback_info info)
+{
+    napi_value undefined = nullptr;
+    napi_get_undefined(env, &undefined);
+    return undefined;
+}
+
+bool NativeEngineTest::AsyncExecuteTaskImmediatelyCanceledSkips(napi_env env)
+{
+    ExceptionScope scope(env);
+    AsyncRunner runner;
+    runner.runningCapacity_ = 1;
+    Task* task = CreateStateTask(env, TaskType::TASK, ExecuteState::CANCELED);
+    if (task == nullptr) {
+        return false;
+    }
+    task->SetValid(false); // the reject timer path stays a no-op for the stack runner
+    AsyncRunner::ExecuteTaskImmediately(&runner, task); // !enqueued -> reject + trigger
+    return task->taskState_ == ExecuteState::CANCELED; // never enqueued
+}
+
+bool NativeEngineTest::AsyncTriggerWaitingTaskSkipsCanceled(napi_env env)
+{
+    ExceptionScope scope(env);
+    AsyncRunner runner;
+    runner.runningCapacity_ = 1;
+    runner.runningCount_ = 1;
+    Task* task = CreateStateTask(env, TaskType::TASK, ExecuteState::CANCELED);
+    if (task == nullptr) {
+        return false;
+    }
+    task->SetValid(false); // the post-loop reject stays a no-op for the stack runner
+    runner.tasks_.push_back(task);
+    runner.TriggerWaitingTask(); // pops, skips the canceled task, rejects afterwards
+    return runner.tasks_.empty() && task->taskState_ == ExecuteState::CANCELED;
+}
+
+bool NativeEngineTest::SeqRunnerTriggerTaskDispatchesFront(napi_env env)
+{
+    ExceptionScope scope(env);
+    SequenceRunner seqRunner;
+    uint64_t seqId = 9850; // 9850: unique test runner id
+    SequenceRunnerManager::GetInstance().StoreRunner(seqId, &seqRunner);
+    Task* task = CreateStateTask(env, TaskType::TASK, ExecuteState::NOT_FOUND);
+    if (task == nullptr) {
+        RemoveRunner(seqId);
+        return false;
+    }
+    seqRunner.tasks_.push_back(task);
+    seqRunner.TriggerTask(env); // dispatches the front task into the manager queue
+    bool dispatched = seqRunner.currentTaskId_.load() == task->taskId_ &&
+        task->taskState_ == ExecuteState::WAITING;
+    TaskManager::GetInstance().RemoveTask(task->taskId_);
+    RemoveRunner(seqId);
+    return dispatched;
+}
+
+bool NativeEngineTest::GetSerializeResultReleasesFuncOnArgsFail(napi_env env)
+{
+    ExceptionScope scope(env);
+    napi_value func = nullptr;
+    napi_create_function(env, "serializeFailArgs", NAPI_AUTO_LENGTH, SerializeNoopCb, nullptr, &func);
+    napi_value external = nullptr;
+    napi_create_external(env, nullptr, nullptr, nullptr, &external);
+    std::tuple<napi_value, napi_value, bool, bool> params = {nullptr, nullptr, false, false};
+    auto [serFunction, serArguments] = Task::GetSerializeResult(env, func, external, params);
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    // The function data must be released before the failure return (task.cpp leak fix).
+    return serFunction == nullptr && serArguments == nullptr && exception != nullptr;
+}
+
+bool NativeEngineTest::TaskManagerDestructorTeardownBranches()
+{
+    // A never-started manager: the destructor tears the null loop state down from
+    // the current thread (TimerStop/UvHandleClose null branches).
+    TaskManager* fresh = new TaskManager();
+    delete fresh;
+    // A joinable manager thread: the destructor joins it before the teardown.
+    TaskManager* joined = new TaskManager();
+    joined->workerManagerThread_ = std::thread([]() {});
+    delete joined;
+    return true;
+}
+
+bool NativeEngineTest::TryTriggerExpandStoppingAndStopLoopBody()
+{
+    TaskManager& taskManager = TaskManager::GetInstance();
+    taskManager.isStopping_.store(true, std::memory_order_release);
+    taskManager.TryTriggerExpand(); // stopping refuses the expand early
+    taskManager.isStopping_.store(false, std::memory_order_release);
+    // The stop callback body runs on the singleton with its current state.
+    TaskManager::StopTaskManagerLoop(nullptr);
+    return !taskManager.isHandleInited_.load();
+}
 } // namespace Commonlibrary::Concurrent::TaskPoolModule

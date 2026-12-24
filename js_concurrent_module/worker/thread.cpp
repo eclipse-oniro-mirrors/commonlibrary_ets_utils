@@ -18,12 +18,43 @@
 namespace Commonlibrary::Concurrent::WorkerModule {
 Thread::Thread() : tId_() {}
 
+Thread::~Thread()
+{
+    JoinOrDetach();
+}
+
+void Thread::JoinOrDetach()
+{
+    uv_thread_t tid;
+    {
+        std::lock_guard<std::mutex> lock(startMutex_);
+        if (!started_) {
+            return;
+        }
+        started_ = false;
+        tid = tId_;
+    }
+    uv_thread_t self = uv_thread_self();
+    if (uv_thread_equal(&self, &tid)) {
+        uv_thread_detach(&tid);
+    } else {
+        uv_thread_join(&tid);
+    }
+}
+
 bool Thread::Start()
 {
+    std::lock_guard<std::mutex> lock(startMutex_);
+    if (started_) {
+        return true;
+    }
     int ret = uv_thread_create(&tId_, [](void* arg) {
         Thread* thread = reinterpret_cast<Thread*>(arg);
         thread->Run();
     }, this);
+    if (ret == 0) {
+        started_ = true;
+    }
     return ret != 0;
 }
 }  // namespace Commonlibrary::Concurrent::WorkerModule
