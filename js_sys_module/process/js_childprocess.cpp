@@ -16,8 +16,11 @@
 #include "js_childprocess.h"
 
 #include <csignal>
+#include <cerrno>
 #include <cstdint>
 #include <map>
+#include <poll.h>
+#include <uv.h>
 #include <unistd.h>
 #include <sys/wait.h>
 #include "securec.h"
@@ -39,6 +42,7 @@ static inline void fdsan_close_with_tag(int fd, uint64_t)
 namespace OHOS::JsSysModule::Process {
     constexpr int MAXSIZE = 1024;
     constexpr int TIME_EXCHANGE = 1000;
+    constexpr int POLL_TIMEOUT_MS = 100;
     std::map<std::string, int> g_signalsMap = {
         {"SIGHUP", 1},
         {"SIGINT", 2},
@@ -73,10 +77,25 @@ namespace OHOS::JsSysModule::Process {
         {"SIGSYS", 31}
     };
 
+    void ChildProcess::CloseFd(int& fd)
+    {
+        if (fd < 0) {
+            return;
+        }
+    #ifndef CROSS_PLATFORM
+        fdsan_close_with_tag(fd, LOG_DOMAIN);
+    #else
+        close(fd);
+    #endif
+        fd = -1;
+    }
+
     int ChildProcess::CreatePipes()
     {
         if (pipe(stdOutFd_) < 0) {
             HILOG_ERROR("ChildProcess:: pipe1 failed %{public}d", errno);
+            stdOutFd_[0] = -1;
+            stdOutFd_[1] = -1;
             return -1;
         }
     #ifndef CROSS_PLATFORM
@@ -85,6 +104,10 @@ namespace OHOS::JsSysModule::Process {
     #endif
         if (pipe(stdErrFd_) < 0) {
             HILOG_ERROR("ChildProcess:: pipe2 failed %{public}d", errno);
+            stdErrFd_[0] = -1;
+            stdErrFd_[1] = -1;
+            CloseFd(stdOutFd_[0]);
+            CloseFd(stdOutFd_[1]);
             return -1;
         }
     #ifndef CROSS_PLATFORM
@@ -125,6 +148,10 @@ namespace OHOS::JsSysModule::Process {
         } else if (pid > 0) {
             if (optionsInfo_ == nullptr) {
                 HILOG_ERROR("ChildProcess:: optionsInfo_ is nullptr");
+                CloseFd(stdOutFd_[0]);
+                CloseFd(stdOutFd_[1]);
+                CloseFd(stdErrFd_[0]);
+                CloseFd(stdErrFd_[1]);
                 return;
             }
             optionsInfo_->pid = pid;
@@ -132,15 +159,14 @@ namespace OHOS::JsSysModule::Process {
             ppid_ = getpid();
             CreateWorker(env);
             StartTimeoutWork(env);
-        #ifndef CROSS_PLATFORM
-            fdsan_close_with_tag(stdErrFd_[1], LOG_DOMAIN);
-            fdsan_close_with_tag(stdOutFd_[1], LOG_DOMAIN);
-        #else
-            close(stdErrFd_[1]);
-            close(stdOutFd_[1]);
-        #endif
+            CloseFd(stdErrFd_[1]);
+            CloseFd(stdOutFd_[1]);
         } else {
             HILOG_ERROR("ChildProcess:: child process create failed");
+            CloseFd(stdOutFd_[0]);
+            CloseFd(stdOutFd_[1]);
+            CloseFd(stdErrFd_[0]);
+            CloseFd(stdErrFd_[1]);
         }
     }
 
@@ -295,12 +321,14 @@ namespace OHOS::JsSysModule::Process {
             return;
         }
         stdOutInfo_ = MakeStdInfo(stdOutFd_[0]);
-        if (stdOutInfo_ != nullptr) {
-            QueueStdioWork(env, stdOutInfo_, "ReadStdOut", ReadStdData, EndStdioWork);
+        stdOutFd_[0] = -1;
+        if (stdOutInfo_ != nullptr && !QueueStdioWork(env, stdOutInfo_, "ReadStdOut", ReadStdData, EndStdioWork)) {
+            HILOG_ERROR("ChildProcess:: stdout stdio work not queued");
         }
         stdErrInfo_ = MakeStdInfo(stdErrFd_[0]);
-        if (stdErrInfo_ != nullptr) {
-            QueueStdioWork(env, stdErrInfo_, "ReadStdErr", ReadStdData, EndStdioWork);
+        stdErrFd_[0] = -1;
+        if (stdErrInfo_ != nullptr && !QueueStdioWork(env, stdErrInfo_, "ReadStdErr", ReadStdData, EndStdioWork)) {
+            HILOG_ERROR("ChildProcess:: stderr stdio work not queued");
         }
     }
 
@@ -314,7 +342,7 @@ namespace OHOS::JsSysModule::Process {
         return info;
     }
 
-    void ChildProcess::QueueStdioWork(napi_env env, const std::shared_ptr<StdInfo>& info, const char* name,
+    bool ChildProcess::QueueStdioWork(napi_env env, const std::shared_ptr<StdInfo>& info, const char* name,
         napi_async_execute_callback execute, napi_async_complete_callback complete)
     {
         napi_value resourceName = nullptr;
@@ -332,45 +360,102 @@ namespace OHOS::JsSysModule::Process {
                 napi_delete_async_work(env, info->worker);
                 info->worker = nullptr;
             }
-            return;
+            return false;
         }
         // Ownership is transferred to the async work; EndStdioWork deletes it.
         holder.release();
+        return true;
+    }
+
+    bool ChildProcess::WaitStdioReadable(const StdInfo& stdInfo)
+    {
+        struct pollfd pfd = { stdInfo.fd, POLLIN, 0 };
+        while (stdInfo.isNeedRun->load(std::memory_order_acquire)) {
+            int pollRet = poll(&pfd, 1, POLL_TIMEOUT_MS);
+            if (pollRet > 0) {
+                return true;
+            }
+            if (pollRet < 0 && errno != EINTR) {
+                HILOG_ERROR("ChildProcess:: stdio poll failed %{public}d", errno);
+                return false;
+            }
+        }
+        return poll(&pfd, 1, 0) > 0;
+    }
+
+    bool ChildProcess::ReadStdioChunk(StdInfo& stdInfo, char* buffer, bool& discarding)
+    {
+        auto readSize = read(stdInfo.fd, buffer, MAXSIZE - 1);
+        if (readSize == 0) {
+            return false;
+        }
+        if (readSize < 0) {
+            if (errno == EINTR) {
+                return true;
+            }
+            HILOG_ERROR("ChildProcess:: stdio read failed %{public}d", errno);
+            return false;
+        }
+        bool overflow = false;
+        bool childAlreadyStopped = false;
+        {
+            std::lock_guard<std::mutex> lock(stdInfo.dataMutex);
+            childAlreadyStopped = !stdInfo.isNeedRun->load(std::memory_order_acquire);
+            if (!discarding) {
+                stdInfo.stdData.append(buffer, static_cast<size_t>(readSize));
+                overflow = stdInfo.stdData.size() > static_cast<size_t>(stdInfo.maxBuffSize);
+            }
+            if (overflow && childAlreadyStopped) {
+                discarding = true;
+                stdInfo.stdData = stdInfo.stdData.substr(0, stdInfo.maxBuffSize);
+                overflow = false;
+            }
+        }
+        if (overflow) {
+            if (!uv_kill(static_cast<int>(stdInfo.pid), SIGKILL)) {
+                discarding = true;
+                stdInfo.isNeedRun->store(false, std::memory_order_release);
+                std::lock_guard<std::mutex> lock(stdInfo.dataMutex);
+                stdInfo.stdData = stdInfo.stdData.substr(0, stdInfo.maxBuffSize);
+            } else {
+                HILOG_ERROR("ChildProcess:: stdio maxBuff kill signal failed");
+            }
+        }
+        if (memset_s(buffer, MAXSIZE, '\0', MAXSIZE) != EOK) {
+            HILOG_ERROR("ChildProcess:: getOutput memset_s failed");
+            return false;
+        }
+        return true;
     }
 
     void ChildProcess::ReadStdData(napi_env env, void* data)
     {
-        auto stdInfo = (*(reinterpret_cast<std::shared_ptr<StdInfo>*>(data))).get();
-        char childStdio[MAXSIZE] = {0};
-        if (stdInfo->isNeedRun == nullptr) {
+        if (data == nullptr) {
             return;
         }
-        while (stdInfo->isNeedRun->load(std::memory_order_acquire)) {
-            auto readSize = read(stdInfo->fd, childStdio, sizeof(childStdio) - 1);
-            bool overflow = false;
-            {
-                std::lock_guard<std::mutex> lock(stdInfo->dataMutex);
-                if (readSize >= 0) {
-                    // Append exactly the bytes read: child output may contain NUL
-                    // bytes, which the +=(const char*) overload would truncate at.
-                    stdInfo->stdData.append(childStdio, static_cast<size_t>(readSize));
-                }
-                overflow = stdInfo->stdData.size() > static_cast<size_t>(stdInfo->maxBuffSize) &&
-                           stdInfo->isNeedRun->load(std::memory_order_acquire);
-            }
-            if (overflow) {
-                if (!kill(stdInfo->pid, SIGKILL)) {
-                    stdInfo->isNeedRun->store(false, std::memory_order_release);
-                    std::lock_guard<std::mutex> lock(stdInfo->dataMutex);
-                    stdInfo->stdData = stdInfo->stdData.substr(0, stdInfo->maxBuffSize);
-                } else {
-                    HILOG_ERROR("ChildProcess:: stdio maxBuff kill signal failed");
-                }
-            }
-            if (memset_s(childStdio, sizeof(childStdio), '\0', MAXSIZE) != EOK) {
-                HILOG_ERROR("ChildProcess:: getOutput memset_s failed");
+        auto& ctx = *reinterpret_cast<std::shared_ptr<StdInfo>*>(data);
+        if (ctx == nullptr || ctx->isNeedRun == nullptr) {
+            return;
+        }
+        auto stdInfo = ctx.get();
+        {
+            std::lock_guard<std::mutex> lock(stdInfo->dataMutex);
+            if (stdInfo->fd < 0) {
+                // The destructor already reclaimed an unclaimed read end.
                 return;
             }
+            stdInfo->fdClaimed = true;
+        }
+        char childStdio[MAXSIZE] = {0};
+        bool discarding = false;
+        bool keepReading = true;
+        while (keepReading) {
+            keepReading = WaitStdioReadable(*stdInfo) &&
+                ReadStdioChunk(*stdInfo, childStdio, discarding);
+        }
+        {
+            std::lock_guard<std::mutex> lock(stdInfo->dataMutex);
+            CloseFd(stdInfo->fd);
         }
     }
 
@@ -449,7 +534,14 @@ namespace OHOS::JsSysModule::Process {
     void ChildProcess::TimeoutListener(napi_env env, void* data)
     {
         std::vector<int32_t> signalType = {SIGINT, SIGQUIT, SIGKILL, SIGTERM};
-        auto temp = (*(reinterpret_cast<std::shared_ptr<OptionsInfo>*>(data))).get();
+        if (data == nullptr) {
+            return;
+        }
+        auto& ctx = *reinterpret_cast<std::shared_ptr<OptionsInfo>*>(data);
+        if (ctx == nullptr || ctx->isNeedRun == nullptr) {
+            return;
+        }
+        auto temp = ctx.get();
         int32_t timeout = temp->timeout * TIME_EXCHANGE;
         if (timeout <= 0) {
             return;
@@ -504,34 +596,40 @@ namespace OHOS::JsSysModule::Process {
         size_t bufferSize = 0;
         if (napi_get_value_string_utf8(env, strValue, nullptr, 0, &bufferSize) != napi_ok) {
             HILOG_ERROR("ChildProcess:: can not get strValue size");
-            return nullptr;
+            return "";
         }
         std::string result = "";
         result.reserve(bufferSize + 1);
         result.resize(bufferSize);
         if (napi_get_value_string_utf8(env, strValue, result.data(), bufferSize + 1, &bufferSize) != napi_ok) {
             HILOG_ERROR("ChildProcess:: can not get strValue value");
-            return nullptr;
+            return "";
         }
         return result;
     }
 
     ChildProcess::~ChildProcess()
     {
-    #ifndef CROSS_PLATFORM
-        if (stdOutFd_[0] >= 0) {
-            fdsan_close_with_tag(stdOutFd_[0], LOG_DOMAIN);
+        CloseFd(stdOutFd_[0]);
+        CloseFd(stdErrFd_[0]);
+        CloseFd(stdOutFd_[1]);
+        CloseFd(stdErrFd_[1]);
+        if (stdOutInfo_ != nullptr) {
+            std::lock_guard<std::mutex> lock(stdOutInfo_->dataMutex);
+            if (!stdOutInfo_->fdClaimed) {
+                CloseFd(stdOutInfo_->fd);
+            }
         }
-        if (stdErrFd_[0] >= 0) {
-            fdsan_close_with_tag(stdErrFd_[0], LOG_DOMAIN);
+        if (stdErrInfo_ != nullptr) {
+            std::lock_guard<std::mutex> lock(stdErrInfo_->dataMutex);
+            if (!stdErrInfo_->fdClaimed) {
+                CloseFd(stdErrInfo_->fd);
+            }
         }
-    #else
-        close(stdOutFd_[0]);
-        close(stdErrFd_[0]);
-    #endif
         if (isWait_ && pid_ > 0) {
             int32_t status = 0;
             waitpid(pid_, &status, 0);
+            isWait_ = false;
         }
         isNeedRun_->store(false, std::memory_order_release);
     }

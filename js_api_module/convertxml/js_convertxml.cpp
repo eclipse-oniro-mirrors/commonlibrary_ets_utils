@@ -348,13 +348,12 @@ namespace OHOS::Xml {
 
     napi_value ConvertXml::Convert(napi_env env, std::string strXml, bool deprecated, bool isLarge, bool isFast)
     {
-        xmlNodePtr curNode = nullptr;
         napi_value object = nullptr;
-        xmlDocPtr doc = nullptr;
         napi_status status = napi_create_object(env, &object);
         if (status != napi_ok) {
             return nullptr;
         }
+        xmlDocPtr doc = nullptr;
         size_t len = strXml.size();
         if (isLarge) {
             prevObj_.clear();
@@ -376,6 +375,17 @@ namespace OHOS::Xml {
             }
             return object;
         }
+        FillXmlResult(env, doc, object, strXml, isLarge || isFast);
+        xmlFreeDoc(doc);
+        if (deprecated_) {
+            SetSpacesInfo(env, object);
+        }
+        return object;
+    }
+
+    void ConvertXml::FillXmlResult(napi_env env, xmlDocPtr doc, const napi_value &object,
+        const std::string &strXml, bool useLargeParser)
+    {
         napi_value subObject = nullptr;
         napi_value subSubObject = nullptr;
         napi_create_object(env, &subSubObject);
@@ -391,15 +401,14 @@ namespace OHOS::Xml {
             napi_set_named_property(env, object, options_.declaration.c_str(), subObject);
         }
         if (doc != nullptr) {
-            curNode = xmlDocGetRootElement(doc);
-            GetPrevNodeList(env, curNode);
-            (isLarge || isFast) ? GetLargeXmlInfo(env, curNode, object, 0) : GetXMLInfo(env, curNode, object, 0);
+            xmlNodePtr curNode = xmlDocGetRootElement(doc);
+            if (curNode != nullptr) {
+                GetPrevNodeList(env, curNode);
+                useLargeParser ? GetLargeXmlInfo(env, curNode, object, 0) : GetXMLInfo(env, curNode, object, 0);
+            } else {
+                HILOG_ERROR("ConvertXml:: xmlDocGetRootElement returns nullptr, no root element in xml");
+            }
         }
-        xmlFreeDoc(doc);
-        if (deprecated_) {
-            SetSpacesInfo(env, object);
-        }
-        return object;
     }
 
     napi_status ConvertXml::DealNapiStrValue(napi_env env, const napi_value napi_StrValue, std::string &result) const

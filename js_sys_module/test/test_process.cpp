@@ -13,12 +13,16 @@
  * limitations under the License.
  */
 
+#include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #include <vector>
@@ -66,6 +70,15 @@ static pid_t g_injectKillFailPid = 0;
 static int g_injectStdioDataOrdinal = 0;
 static void* g_injectStdioDataOverride = nullptr;
 static int g_injectMemsetFail = 0;
+static int g_injectForkFailOnce = 0;
+static int g_injectGetValueStrFailOnce = 0;
+static int g_injectCreateRefFailOnce = 0;
+static int g_injectPollErrOnce = 0;
+static int g_injectQueueFakeOkOrdinal = 0;
+static int g_delayReaderPollCount = 0;
+static useconds_t g_delayReaderPollUs = 0;
+static int g_injectReadErrOnce = 0;
+static int g_injectReadEintrOnce = 0;
 static std::vector<int> g_fillFds;
 static rlim_t g_originalNoFileLimit = 0;
 
@@ -114,6 +127,15 @@ extern "C" napi_status napi_queue_async_work_with_qos(napi_env env, napi_async_w
         g_injectQueueWorkQosOrdinal--;
         if (g_injectQueueWorkQosOrdinal == 0) {
             return napi_generic_failure;
+        }
+    }
+    if (g_injectQueueFakeOkOrdinal > 0) {
+        g_injectQueueFakeOkOrdinal--;
+        if (g_injectQueueFakeOkOrdinal == 0) {
+            // Mimic the arkui_napi defect: napi_queue_async_work_with_qos returns
+            // napi_ok even when the underlying NativeAsyncWork::QueueWithQos fails,
+            // so the queued work never actually runs.
+            return napi_ok;
         }
     }
     using Fn = napi_status (*)(napi_env, napi_async_work, napi_qos_t);
@@ -200,6 +222,102 @@ extern "C" int Kill(pid_t pid, int sig)
     return real(pid, sig);
 }
 
+extern "C" pid_t Fork() __asm__ ("fork");
+extern "C" pid_t Fork()
+{
+    if (g_injectForkFailOnce != 0) {
+        g_injectForkFailOnce = 0;
+        errno = EAGAIN;
+        return -1;
+    }
+    using Fn = pid_t (*)(void);
+    Fn real = RealSymbol<Fn>("fork");
+    if (real == nullptr) {
+        errno = EAGAIN;
+        return -1;
+    }
+    return real();
+}
+
+extern "C" int Poll(struct pollfd* fds, nfds_t nfds, int timeout) __asm__ ("poll");
+extern "C" int Poll(struct pollfd* fds, nfds_t nfds, int timeout)
+{
+    // The stdio reader polls exactly one POLLIN fd with the 100 ms timeout.
+    if (g_delayReaderPollCount > 0 && g_delayReaderPollUs > 0 && nfds == 1 && fds != nullptr &&
+        timeout == 100 && (fds->events & POLLIN) != 0) { // 100: POLL_TIMEOUT_MS
+        // Hold the first N reader polls so the child is reaped (isNeedRun cleared)
+        // before the readers observe the pipe data.
+        g_delayReaderPollCount--;
+        usleep(g_delayReaderPollUs);
+    }
+    if (g_injectPollErrOnce != 0 && nfds == 1 && fds != nullptr && timeout == 100 && // 100: POLL_TIMEOUT_MS
+        (fds->events & POLLIN) != 0) {
+        g_injectPollErrOnce = 0;
+        errno = EINVAL;
+        return -1;
+    }
+    using Fn = int (*)(struct pollfd*, nfds_t, int);
+    static Fn real = RealSymbol<Fn>("poll");
+    if (real == nullptr) {
+        errno = EINVAL;
+        return -1;
+    }
+    return real(fds, nfds, timeout);
+}
+
+extern "C" ssize_t Read(int fd, void* buf, size_t count) __asm__ ("read");
+extern "C" ssize_t Read(int fd, void* buf, size_t count)
+{
+    // The stdio reader reads at most MAXSIZE - 1 (1023) bytes per chunk.
+    if (g_injectReadEintrOnce != 0 && count == 1023) { // 1023: reader chunk size
+        g_injectReadEintrOnce = 0;
+        errno = EINTR;
+        return -1;
+    }
+    if (g_injectReadErrOnce != 0 && count == 1023) { // 1023: reader chunk size
+        g_injectReadErrOnce = 0;
+        errno = EIO;
+        return -1;
+    }
+    using Fn = ssize_t (*)(int, void*, size_t);
+    static Fn real = RealSymbol<Fn>("read");
+    if (real == nullptr) {
+        errno = EIO;
+        return -1;
+    }
+    return real(fd, buf, count);
+}
+
+extern "C" napi_status napi_get_value_string_utf8(napi_env env, napi_value value, char* buf, size_t bufsize,
+                                                  size_t* result)
+{
+    // RequireStrValue's second call copies the string into a non-null buffer.
+    if (g_injectGetValueStrFailOnce != 0 && buf != nullptr) {
+        g_injectGetValueStrFailOnce = 0;
+        return napi_generic_failure;
+    }
+    using Fn = napi_status (*)(napi_env, napi_value, char*, size_t, size_t*);
+    Fn real = RealSymbol<Fn>("napi_get_value_string_utf8");
+    if (real == nullptr) {
+        return napi_generic_failure;
+    }
+    return real(env, value, buf, bufsize, result);
+}
+
+extern "C" napi_status napi_create_reference(napi_env env, napi_value value, uint32_t refcount, napi_ref* result)
+{
+    if (g_injectCreateRefFailOnce != 0) {
+        g_injectCreateRefFailOnce = 0;
+        return napi_generic_failure;
+    }
+    using Fn = napi_status (*)(napi_env, napi_value, uint32_t, napi_ref*);
+    Fn real = RealSymbol<Fn>("napi_create_reference");
+    if (real == nullptr) {
+        return napi_generic_failure;
+    }
+    return real(env, value, refcount, result);
+}
+
 int HighestOpenFd()
 {
     DIR* dir = opendir("/proc/self/fd");
@@ -220,6 +338,27 @@ int HighestOpenFd()
     }
     (void)closedir(dir);
     return highest;
+}
+
+int CountOpenFds()
+{
+    DIR* dir = opendir("/proc/self/fd");
+    if (dir == nullptr) {
+        return -1;
+    }
+    int count = 0;
+    struct dirent* entry = nullptr;
+    while ((entry = readdir(dir)) != nullptr) {
+        char* end = nullptr;
+        long fd = strtol(entry->d_name, &end, 10); // 10: decimal
+        if (end == nullptr || *end != '\0' || fd < 0) {
+            continue;
+        }
+        count++;
+    }
+    (void)closedir(dir);
+    // Subtract the directory handle itself, which is open during the scan.
+    return count - 1;
 }
 
 bool ExhaustFdTable(size_t freeSlots)
@@ -1839,6 +1978,8 @@ HWTEST_F(NativeEngineTest, ProcessChildGetOutputArraybufferFailTest001, testing:
     g_injectCreateArraybufferFail = 1;
     napi_value output = childprocess->GetOutput(env);
     ASSERT_TRUE(output == nullptr);
+    napi_value pendingException = nullptr;
+    ASSERT_EQ(napi_get_and_clear_last_exception(env, &pendingException), napi_ok);
     childprocess->Wait(env);
     delete childprocess;
 }
@@ -1857,6 +1998,8 @@ HWTEST_F(NativeEngineTest, ProcessChildGetErrorOutputArraybufferFailTest001, tes
     g_injectCreateArraybufferFail = 1;
     napi_value errorOutput = childprocess->GetErrorOutput(env);
     ASSERT_TRUE(errorOutput == nullptr);
+    napi_value pendingException = nullptr;
+    ASSERT_EQ(napi_get_and_clear_last_exception(env, &pendingException), napi_ok);
     childprocess->Wait(env);
     delete childprocess;
 }
@@ -2067,4 +2210,336 @@ HWTEST_F(NativeEngineTest, ProcessChildStdioMemsetFailTest001, testing::ext::Tes
     childprocess->Wait(env);
     ASSERT_EQ(ChildInt32Value(env, childprocess->GetExitCode(env)), 0);
     delete childprocess;
+}
+
+/**
+ * @tc.name: ProcessChildNoOutputExitTest001
+ * @tc.desc: A child that produces no output reaches EOF: the reader breaks out instead of
+ *           spinning, the captured output is empty and the exit code is still reported.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildNoOutputExitTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, MakeCmd(env, "true"),
+        nullptr);
+    childprocess->Wait(env);
+    ASSERT_EQ(ChildInt32Value(env, childprocess->GetExitCode(env)), 0);
+    usleep(200000); // 200000: 200 ms, let both readers observe EOF
+    napi_value output = childprocess->GetOutput(env);
+    std::vector<uint8_t> bytes;
+    CapturePromiseBytes(env, output, bytes);
+    ASSERT_EQ(bytes.size(), 1); // 1: no data plus the trailing NUL
+    ASSERT_EQ(bytes[0], 0);
+    delete childprocess;
+}
+
+/**
+ * @tc.name: ProcessChildUnspawnedFdTest001
+ * @tc.desc: A ChildProcess that never spawned initializes its pipe fds to -1, so the
+ *           destructor does not close stdin (fd 0).
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildUnspawnedFdTest001, testing::ext::TestSize.Level0)
+{
+    int stdinFlagsBefore = fcntl(STDIN_FILENO, F_GETFD);
+    OHOS::JsSysModule::Process::ChildProcess* childprocess =
+        new OHOS::JsSysModule::Process::ChildProcess();
+    delete childprocess;
+    ASSERT_EQ(fcntl(STDIN_FILENO, F_GETFD), stdinFlagsBefore);
+}
+
+/**
+ * @tc.name: ProcessChildNonStringCommandTest001
+ * @tc.desc: A non-string command makes RequireStrValue fail; it returns an empty string
+ *           (instead of constructing std::string from nullptr) and the spawn still completes.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildNonStringCommandTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    napi_value command = nullptr;
+    ASSERT_CHECK_CALL(napi_create_int32(env, 123, &command)); // 123: not a string
+    OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, command, nullptr);
+    ASSERT_GT(ChildPidToInt(env, childprocess->Getpid(env)), 0);
+    childprocess->Wait(env);
+    ASSERT_EQ(ChildInt32Value(env, childprocess->GetExitCode(env)), 0);
+    delete childprocess;
+}
+
+/**
+ * @tc.name: ProcessOnEmptyEventTest001
+ * @tc.desc: An empty event name is rejected before napi_create_reference, so On/Off behave as
+ *           "no listener" without leaking the callback reference.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessOnEmptyEventTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    OHOS::JsSysModule::Process::Process process;
+    napi_value event = nullptr;
+    napi_create_string_utf8(env, "", 0, &event);
+    napi_value cb = nullptr;
+    napi_create_function(env, "cbMethod", NAPI_AUTO_LENGTH, Method, nullptr, &cb);
+    process.On(env, event, cb);
+    napi_value offResult = process.Off(env, event);
+    ASSERT_FALSE(ChildBoolValue(env, offResult));
+}
+
+/**
+ * @tc.name: ProcessOnCreateRefFailTest001
+ * @tc.desc: napi_create_reference fails inside On, so the listener is not registered and
+ *           Off reports "no listener".
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessOnCreateRefFailTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    OHOS::JsSysModule::Process::Process process;
+    napi_value event = nullptr;
+    std::string eventName = "UnHandleRejection";
+    napi_create_string_utf8(env, eventName.c_str(), eventName.length(), &event);
+    napi_value cb = nullptr;
+    napi_create_function(env, "cbMethod", NAPI_AUTO_LENGTH, Method, nullptr, &cb);
+    g_injectCreateRefFailOnce = 1;
+    process.On(env, event, cb);
+    napi_value offResult = process.Off(env, event);
+    ASSERT_FALSE(ChildBoolValue(env, offResult));
+}
+
+/**
+ * @tc.name: ProcessChildForkFailTest001
+ * @tc.desc: fork fails inside Spawn: the else branch closes all four pipe fds and the
+ *           instance reports an undefined pid.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildForkFailTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    OHOS::JsSysModule::Process::ChildProcess* childprocess =
+        new OHOS::JsSysModule::Process::ChildProcess();
+    childprocess->InitOptionsInfo(env, nullptr);
+    g_injectForkFailOnce = 1;
+    childprocess->Spawn(env, MakeCmd(env, "echo nofork"));
+    napi_value pid = childprocess->Getpid(env);
+    ASSERT_CHECK_VALUE_TYPE(env, pid, napi_undefined);
+    delete childprocess;
+}
+
+/**
+ * @tc.name: ProcessChildSpawnNoOptionsTest001
+ * @tc.desc: Spawn without InitOptionsInfo hits the optionsInfo_ == nullptr branch: the read
+ *           ends are closed instead of leaking and the instance stays unspawned.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildSpawnNoOptionsTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    OHOS::JsSysModule::Process::ChildProcess* childprocess =
+        new OHOS::JsSysModule::Process::ChildProcess();
+    childprocess->Spawn(env, MakeCmd(env, "true"));
+    napi_value pid = childprocess->Getpid(env);
+    ASSERT_CHECK_VALUE_TYPE(env, pid, napi_undefined);
+    // The child is not tracked by this instance (early return before pid_ is stored),
+    // so it has to be reaped explicitly to avoid a zombie for the rest of the run.
+    wait(nullptr);
+    delete childprocess;
+}
+
+/**
+ * @tc.name: ProcessChildStdioWorkCreateFailTest001
+ * @tc.desc: The stdout reader work creation fails, so QueueStdioWork returns false, the
+ *           fd ownership is not transferred and the destructor closes the pipe.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildStdioWorkCreateFailTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    g_injectCreateAsyncWorkOrdinal = 1; // 1: the stdout reader create fails
+    OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, MakeCmd(env, "echo hi"),
+        nullptr);
+    childprocess->Wait(env);
+    ASSERT_EQ(ChildInt32Value(env, childprocess->GetExitCode(env)), 0);
+    delete childprocess;
+}
+
+/**
+ * @tc.name: ProcessChildStderrQueueFailTest001
+ * @tc.desc: The stderr reader work is created but fails to be queued, so the stderr
+ *           ownership is not transferred (fd stays valid) and the rest works normally.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildStderrQueueFailTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    g_injectQueueWorkQosOrdinal = 2; // 2: the stderr reader queue fails
+    OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, MakeCmd(env,
+        "echo hi >&2"), nullptr);
+    childprocess->Wait(env);
+    ASSERT_EQ(ChildInt32Value(env, childprocess->GetExitCode(env)), 0);
+    delete childprocess;
+}
+
+/**
+ * @tc.name: ProcessChildRequireStrValueCopyFailTest001
+ * @tc.desc: The second napi_get_value_string_utf8 call in RequireStrValue fails, the
+ *           command degrades to an empty string and the child still runs and exits 0.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildRequireStrValueCopyFailTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    OHOS::JsSysModule::Process::ChildProcess* childprocess =
+        new OHOS::JsSysModule::Process::ChildProcess();
+    childprocess->InitOptionsInfo(env, nullptr);
+    g_injectGetValueStrFailOnce = 1;
+    childprocess->Spawn(env, MakeCmd(env, ""));
+    childprocess->Wait(env);
+    ASSERT_EQ(ChildInt32Value(env, childprocess->GetExitCode(env)), 0);
+    delete childprocess;
+}
+
+/**
+ * @tc.name: ProcessChildStdioPollErrorTest001
+ * @tc.desc: poll fails with a non-EINTR errno inside WaitStdioReadable: the reader stops
+ *           instead of spinning and the child exit code is still reported. The child must
+ *           not write stdout: the injected poll error closes the pipe read end early and a
+ *           writing child would die with SIGPIPE (13).
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildStdioPollErrorTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    g_injectPollErrOnce = 1;
+    OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, MakeCmd(env, "sleep 1"),
+        nullptr);
+    childprocess->Wait(env);
+    ASSERT_EQ(ChildInt32Value(env, childprocess->GetExitCode(env)), 0);
+    delete childprocess;
+}
+
+/**
+ * @tc.name: ProcessChildStdioReadEintrTest001
+ * @tc.desc: The first reader chunk read is interrupted (EINTR): ReadStdioChunk keeps
+ *           reading and the captured output still contains the child output.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildStdioReadEintrTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    g_injectReadEintrOnce = 1;
+    OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, MakeCmd(env, "echo hi"),
+        nullptr);
+    childprocess->Wait(env);
+    usleep(200000); // 200000: 200 ms, let both readers observe EOF
+    std::vector<uint8_t> bytes;
+    CapturePromiseBytes(env, childprocess->GetOutput(env), bytes);
+    ASSERT_GT(bytes.size(), 0); // the reader survived the interruption
+    delete childprocess;
+}
+
+/**
+ * @tc.name: ProcessChildStdioReadErrorTest001
+ * @tc.desc: The reader chunk read fails with a non-EINTR errno: the reader loop ends
+ *           (no spinning) and the child exit code is still reported.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildStdioReadErrorTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    g_injectReadErrOnce = 1;
+    OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, MakeCmd(env, "echo hi"),
+        nullptr);
+    childprocess->Wait(env);
+    ASSERT_EQ(ChildInt32Value(env, childprocess->GetExitCode(env)), 0);
+    delete childprocess;
+}
+
+/**
+ * @tc.name: ProcessChildDestructorTimeoutBoundedTest001
+ * @tc.desc: The destructor keeps isNeedRun_ true until the child is reaped, so
+ *           TimeoutListener still kills a long-running child by options.timeout
+ *           while the destructor blocks in waitpid: a 10 s child with a 100 ms
+ *           timeout is destroyed far below 5 s instead of blocking for 10 s.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildDestructorTimeoutBoundedTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    napi_value options = nullptr;
+    MakeChildOptions(env, 100, SIGKILL, -1, options); // 100: 100 ms timeout, SIGKILL as killSignal
+    OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, MakeCmd(env, "sleep 10"),
+        options);
+    int32_t pid = ChildPidToInt(env, childprocess->Getpid(env));
+    ASSERT_GT(pid, 0);
+    // Simulate the JS finalizer destroying the object while the child runs.
+    auto started = std::chrono::steady_clock::now();
+    delete childprocess;
+    auto finished = std::chrono::steady_clock::now();
+    int64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(finished - started).count();
+    // 5000: well below the 10 s child runtime; the pre-fix destructor blocked the full 10 s.
+    ASSERT_LT(elapsedMs, 5000);
+    // The timeout listener must have killed and reaped the child.
+    ASSERT_NE(kill(pid, 0), 0);
+}
+
+/**
+ * @tc.name: ProcessChildMaxBufferTailAfterWaitTest001
+ * @tc.desc: A tail read after Wait already reaped the child (isNeedRun false) still
+ *           enforces maxBuffer: the delayed reader polls 40 bytes only after Wait
+ *           cleared the flag, so the tail is truncated to maxBuffer instead of
+ *           keeping the full 40 bytes (pre-fix behavior) and the child is not killed.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildMaxBufferTailAfterWaitTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    napi_value options = nullptr;
+    MakeChildOptions(env, -1, 0, 16, options); // timeout absent, maxBuffer 16
+    // Hold the first poll of both readers: Wait reaps the child (isNeedRun false)
+    // before any reader observes the 40 bytes written at 300 ms.
+    g_delayReaderPollUs = 500000; // 500000: 500 ms, longer than the child runtime
+    g_delayReaderPollCount = 2; // 2: one delayed poll per reader (stdout and stderr)
+    OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, MakeCmd(env,
+        "sleep 0.3; printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'"), options);
+    childprocess->Wait(env);
+    // The stopped-child branch truncates instead of killing: exit code stays 0.
+    ASSERT_EQ(ChildInt32Value(env, childprocess->GetExitCode(env)), 0);
+    usleep(400000); // 400000: 400 ms, let the delayed readers drain and truncate the tail
+    napi_value output = childprocess->GetOutput(env);
+    bool isPromise = false;
+    napi_is_promise(env, output, &isPromise);
+    ASSERT_TRUE(isPromise);
+    std::vector<uint8_t> bytes;
+    CapturePromiseBytes(env, output, bytes);
+    ASSERT_EQ(bytes.size(), 17); // 17: maxBuffer 16 plus the trailing NUL of the Uint8Array
+    for (size_t i = 0; i < 16; i++) { // 16: maxBuffer
+        ASSERT_EQ(bytes[i], static_cast<uint8_t>('a'));
+    }
+    ASSERT_EQ(bytes[16], 0); // 16: trailing NUL
+    delete childprocess;
+}
+
+/**
+ * @tc.name: ProcessChildFakeQueueOkNoFdLeakTest001
+ * @tc.desc: When napi_queue_async_work_with_qos fakes success for both reader works
+ *           (the arkui_napi QueueWithQos defect), the read-end ownership is already
+ *           inside StdInfo and the destructor fallback closes it: destroying the
+ *           ChildProcess leaks no pipe read-end fd (pre-fix behavior leaked 2).
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ProcessChildFakeQueueOkNoFdLeakTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    int fdsBefore = CountOpenFds();
+    ASSERT_GE(fdsBefore, 0);
+    g_injectQueueFakeOkOrdinal = 2; // 2: both reader queues report fake napi_ok
+    OHOS::JsSysModule::Process::ChildProcess* childprocess = RunCommand(env, MakeCmd(env, "echo hi"),
+        nullptr);
+    childprocess->Wait(env);
+    ASSERT_EQ(ChildInt32Value(env, childprocess->GetExitCode(env)), 0);
+    delete childprocess;
+    // The destructor fallback (dataMutex-serialized CloseFd) must have closed the
+    // two orphaned read ends, so the open fd count is back to the pre-spawn value.
+    ASSERT_EQ(CountOpenFds(), fdsBefore);
 }

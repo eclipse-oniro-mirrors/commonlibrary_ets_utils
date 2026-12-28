@@ -19,6 +19,7 @@
 #include <codecvt>
 #include <thread>
 #include <chrono>
+#include <dlfcn.h>
 #include "ark_native_engine.h"
 #include "commonlibrary/ets_utils/js_util_module/util/native_module_util.h"
 #include "commonlibrary/ets_utils/js_util_module/util/js_base64.h"
@@ -52,6 +53,33 @@
 
 static constexpr const char* ENABLE_LOCAL_HANDLE_DETECTION = "enableLocalHandleDetection";
 static constexpr const char* ARKTSVM_NAME = "ArkTSVM";
+
+// Fault injection for the async Base64 decode error paths.
+static int g_injectOpenScopeFailOnce = 0;
+
+template<typename T>
+T RealUtilSymbol(const char* name)
+{
+    void* sym = dlsym(RTLD_NEXT, name);
+    if (sym == nullptr) {
+        return nullptr;
+    }
+    return reinterpret_cast<T>(sym);
+}
+
+extern "C" napi_status napi_open_handle_scope(napi_env env, napi_handle_scope* result)
+{
+    if (g_injectOpenScopeFailOnce != 0) {
+        g_injectOpenScopeFailOnce = 0;
+        return napi_generic_failure;
+    }
+    using Fn = napi_status (*)(napi_env, napi_handle_scope*);
+    static Fn real = RealUtilSymbol<Fn>("napi_open_handle_scope");
+    if (real == nullptr) {
+        return napi_generic_failure;
+    }
+    return real(env, result);
+}
 
 /* @tc.name: GetStringUUIDTest001
  * @tc.desc: Test Generate a random RFC 4122 version 4 UUID.
@@ -7950,6 +7978,114 @@ HWTEST_F(NativeEngineTest, DecodeAsyncHelperTest001, testing::ext::TestSize.Leve
         napi_call_function(env, instance, testFunc, 2, args, &funcResultValue); // 2: number of arguments
         ASSERT_NE(funcResultValue, nullptr);
     });
+}
+
+/**
+ * @tc.name: DecodeAsyncUint8Test001
+ * @tc.desc: Async decode of a Uint8Array input: the decode info does not take ownership of
+ *           the typed array backing store, ReleaseDecodeInfo must not free it.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, DecodeAsyncUint8Test001, testing::ext::TestSize.Level0)
+{
+    RunInNapiTestEnv([this](napi_env env) {
+        napi_value exports = nullptr;
+        napi_create_object(env, &exports);
+        OHOS::Util::Base64Init(env, exports);
+        napi_value base64Class = nullptr;
+        napi_get_named_property(env, exports, "Base64", &base64Class);
+
+        napi_value instance = nullptr;
+        napi_new_instance(env, base64Class, 0, nullptr, &instance);
+        ASSERT_NE(instance, nullptr);
+
+        napi_value testFunc = nullptr;
+        napi_value funcResultValue = nullptr;
+        napi_get_named_property(env, instance, "decode", &testFunc);
+
+        // "SGVsbG8=" is "Hello" in base64, given as a Uint8Array instead of a string.
+        uint8_t base64Bytes[] = {'S', 'G', 'V', 's', 'b', 'G', '8', '='}; // 8: base64 of "Hello"
+        napi_value arrayBuffer = nullptr;
+        void* data = nullptr;
+        napi_create_arraybuffer(env, sizeof(base64Bytes), &data, &arrayBuffer);
+        int ret = memcpy_s(data, sizeof(base64Bytes), base64Bytes, sizeof(base64Bytes));
+        ASSERT_EQ(0, ret);
+        napi_value uint8Array = nullptr;
+        napi_create_typedarray(env, napi_uint8_array, sizeof(base64Bytes), arrayBuffer, 0, &uint8Array);
+
+        napi_call_function(env, instance, testFunc, 1, &uint8Array, &funcResultValue); // 1: args count
+        ASSERT_NE(funcResultValue, nullptr);
+    });
+}
+
+/**
+ * @tc.name: DecodeAsyncRejectTest001
+ * @tc.desc: Async decode of "=" has zero-length output with a null decode result, so the
+ *           memcpy into the arraybuffer fails and the promise is rejected (RejectDecode)
+ *           instead of crashing or leaking the decode info.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, DecodeAsyncRejectTest001, testing::ext::TestSize.Level0)
+{
+    RunInNapiTestEnv([this](napi_env env) {
+        napi_value exports = nullptr;
+        napi_create_object(env, &exports);
+        OHOS::Util::Base64Init(env, exports);
+        napi_value base64Class = nullptr;
+        napi_get_named_property(env, exports, "Base64", &base64Class);
+
+        napi_value instance = nullptr;
+        napi_new_instance(env, base64Class, 0, nullptr, &instance);
+        ASSERT_NE(instance, nullptr);
+
+        napi_value testFunc = nullptr;
+        napi_value funcResultValue = nullptr;
+        napi_get_named_property(env, instance, "decode", &testFunc);
+
+        napi_value arg = nullptr;
+        napi_create_string_utf8(env, "=", 1, &arg); // 1: a padding-only input, no decodable bits
+        napi_call_function(env, instance, testFunc, 1, &arg, &funcResultValue); // 1: args count
+        ASSERT_NE(funcResultValue, nullptr);
+        bool isPromise = false;
+        ASSERT_CHECK_CALL(napi_is_promise(env, funcResultValue, &isPromise));
+        ASSERT_TRUE(isPromise);
+    });
+}
+
+/**
+ * @tc.name: DecodeAsyncScopeFailTest001
+ * @tc.desc: Opening the handle scope fails in EndStdDecode: the decode is rejected and the
+ *           decode info is released without a scope (ReleaseDecodeInfo null-scope branch).
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, DecodeAsyncScopeFailTest001, testing::ext::TestSize.Level0)
+{
+    // The scope failure must be armed for the async completion (EndStdDecode runs while
+    // the ark runtime is destroyed inside RunInNapiTestEnv), so arm it around the whole
+    // environment lifetime and disarm it once the thread has been joined.
+    g_injectOpenScopeFailOnce = 1;
+    RunInNapiTestEnv([this](napi_env env) {
+        napi_value exports = nullptr;
+        napi_create_object(env, &exports);
+        OHOS::Util::Base64Init(env, exports);
+        napi_value base64Class = nullptr;
+        napi_get_named_property(env, exports, "Base64", &base64Class);
+
+        napi_value instance = nullptr;
+        napi_new_instance(env, base64Class, 0, nullptr, &instance);
+        ASSERT_NE(instance, nullptr);
+
+        napi_value testFunc = nullptr;
+        napi_value funcResultValue = nullptr;
+        napi_get_named_property(env, instance, "decode", &testFunc);
+
+        napi_value arg = nullptr;
+        std::string base64Str = "SGVsbG8="; // "Hello" in base64
+        napi_create_string_utf8(env, base64Str.c_str(), base64Str.size(), &arg);
+        napi_call_function(env, instance, testFunc, 1, &arg, &funcResultValue); // 1: args count
+        ASSERT_NE(funcResultValue, nullptr);
+    });
+    g_injectOpenScopeFailOnce = 0;
 }
 
 // ============================================================================

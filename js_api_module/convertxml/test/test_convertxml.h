@@ -36,6 +36,8 @@ public:
     static void Replace(napi_env env, std::string &str, const std::string src, const std::string dst);
     static void DealCDataInfo(napi_env env, bool bCData, xmlNodePtr &curNode);
     static void GetAnDSetPrevNodeList(napi_env env, xmlNodePtr curNode);
+    static void CallFillXmlResultNullDoc(napi_env env, ConvertXml &convertXml, const napi_value &object);
+    static void CallFillXmlResultNoVersion(napi_env env, ConvertXml &convertXml, const napi_value &object);
 };
 
 std::string CxmlTest::Trim(napi_env env, std::string strXmltrim)
@@ -115,6 +117,22 @@ void CxmlTest::GetAnDSetPrevNodeList(napi_env env, xmlNodePtr curNode)
     napi_create_array(env, &recvElement);
     int32_t index = 0;
     convert.SetPrevInfo(env, recvElement, 0, index);
+}
+
+void CxmlTest::CallFillXmlResultNullDoc(napi_env env, ConvertXml &convertXml, const napi_value &object)
+{
+    // A null doc is allowed: FillXmlResult must skip the root traversal entirely.
+    convertXml.FillXmlResult(env, nullptr, object, "", false);
+}
+
+void CxmlTest::CallFillXmlResultNoVersion(napi_env env, ConvertXml &convertXml, const napi_value &object)
+{
+    // A doc without version/encoding/root exercises the null version and encoding guards.
+    xmlDocPtr doc = xmlNewDoc(nullptr);
+    if (doc != nullptr) {
+        convertXml.FillXmlResult(env, doc, object, "a", false);
+        xmlFreeDoc(doc);
+    }
 }
 }
 #endif // TEST_CONVERTXML_H

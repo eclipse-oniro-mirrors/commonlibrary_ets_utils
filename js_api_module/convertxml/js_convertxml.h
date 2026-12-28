@@ -143,6 +143,8 @@ namespace OHOS::Xml {
         void SetPrevInfo(napi_env env, const napi_value &recvElement, int flag, int32_t &index1) const;
         void SetDefaultKey(size_t i, const std::string strRecv);
         void SetSpacesInfo(napi_env env, const napi_value &object) const;
+        void FillXmlResult(napi_env env, xmlDocPtr doc, const napi_value &object,
+                           const std::string &strXml, bool useLargeParser);
         void DealSingleLine(napi_env env, std::string &strXml, const napi_value &object, bool isLarge);
         void DealComplex(napi_env env, std::string &strXml, const napi_value &object, bool isLarge) const;
         void Replace(std::string &str, const std::string src, const std::string dst) const;
