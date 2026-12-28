@@ -32,6 +32,12 @@ public:
     }
 
 protected:
+    // Detaches the running thread before Run() is entered: nobody can join a
+    // thread that deletes itself once its entry finishes. Virtual so tests can
+    // observe the single real detach instead of repeating it (a second detach
+    // on an already-detached thread is undefined per POSIX and returns 0 on musl).
+    virtual int DetachSelf();
+
     uv_thread_t tid_ {0};
 };
 }  // namespace Commonlibrary::Concurrent::TaskPoolModule

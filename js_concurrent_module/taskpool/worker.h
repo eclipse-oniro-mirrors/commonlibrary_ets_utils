@@ -169,7 +169,8 @@ private:
         Worker* worker_ = nullptr;
     };
 
-    void StartExecuteInThread();
+    bool StartExecuteInThread();
+    bool PublishReadyAndCheckRequest();
     static void ExecuteInThread(const void* data);
     bool PrepareForWorkerInstance();
     void ReleaseWorkerThreadContent();
@@ -216,6 +217,12 @@ private:
 
     std::atomic<int32_t> runningCount_ = 0;
     std::atomic<bool> idleState_ = true; // true means the worker is idle
+    // The release handshake (request recording, readiness publication, signal
+    // sending and release-handle closing) is serialized by releaseSignalMutex_:
+    // relaxed accesses below only need the mutex-provided happens-before.
+    std::mutex releaseSignalMutex_;
+    std::atomic<bool> releaseRequested_ {false};
+    std::atomic<bool> handleReady_ {false};
     std::atomic<uint64_t> idlePoint_ = ConcurrentHelper::GetMilliseconds();
     std::atomic<uint64_t> startTime_ = ConcurrentHelper::GetMilliseconds();
     std::atomic<uint64_t> wakeUpTime_ = ConcurrentHelper::GetMilliseconds();

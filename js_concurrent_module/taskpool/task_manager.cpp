@@ -15,6 +15,7 @@
 
 #include "task_manager.h"
 
+#include <chrono>
 #include <securec.h>
 #include <thread>
 
@@ -84,6 +85,13 @@ static const std::map<Priority, OHOS::AppExecFwk::EventQueue::Priority> TASK_EVE
 #endif
 
 // ----------------------------------- TaskManager ----------------------------------------
+std::atomic<bool> TaskManager::isShutdown_ = false;
+
+bool TaskManager::IsShutdown()
+{
+    return isShutdown_.load(std::memory_order_acquire);
+}
+
 TaskManager& TaskManager::GetInstance()
 {
     static TaskManager manager;
@@ -105,11 +113,26 @@ TaskManager::~TaskManager()
 
     {
         std::lock_guard<std::recursive_mutex> lock(workersMutex_);
+        // Single ownership: only the worker thread may delete itself (the tail of
+        // Worker::ExecuteInThread). Deleting here races with that delete and with any
+        // state the worker is still touching, causing UAF/double-free. At shutdown just
+        // wake the worker loops so they exit and self-release.
         for (auto& worker : workers_) {
-            delete worker;
+            if (worker != nullptr) {
+                worker->PostReleaseSignal();
+            }
         }
+        idleWorkers_.clear();
+        timeoutWorkers_.clear();
         workers_.clear();
     }
+
+    // Bounded wait (outside workersMutex_) until every registered worker thread has
+    // finished its self-release: after this point no worker touches manager state
+    // anymore, so the teardown below and the member destruction cannot race with
+    // an ExecuteInThread tail. Covers both the libuv and the FFRT backends, whose
+    // threads all exit through that tail.
+    WaitForWorkersExit();
 
     {
         std::lock_guard<std::mutex> lock(callbackMutex_);
@@ -136,6 +159,10 @@ TaskManager::~TaskManager()
 
 void TaskManager::StopManagerThread()
 {
+    // Publish the shutdown request before anything else: workers and the
+    // admission gate must observe it during the whole teardown (including the
+    // manager-thread join below), so they skip manager access and force-release.
+    isShutdown_.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(stopMutex_);
         isStopping_.store(true, std::memory_order_release);
@@ -886,6 +913,11 @@ void TaskManager::NotifyWorkerIdle(Worker* worker)
     CountTraceForWorker();
 }
 
+void TaskManager::NotifyWorkerExpanding()
+{
+    expandingCount_++;
+}
+
 void TaskManager::NotifyWorkerCreated(Worker* worker)
 {
     NotifyWorkerIdle(worker);
@@ -897,11 +929,52 @@ void TaskManager::NotifyWorkerCreateFailed()
     expandingCount_--;
 }
 
-void TaskManager::NotifyWorkerAdded(Worker* worker)
+bool TaskManager::NotifyWorkerAdded(Worker* worker)
 {
-    std::lock_guard<std::recursive_mutex> lock(workersMutex_);
-    workers_.insert(worker);
-    HILOG_DEBUG("taskpool:: a new worker has been added and the current num is %{public}zu", workers_.size());
+    // Admission and registration are one synchronized handoff: workersMutex_ is
+    // nested inside workerExitMutex_, so a worker is either fully registered
+    // (counted and visible to the destructor's single release-scan) or refused
+    // at the gate - it can never be counted and miss that only scan.
+    std::lock_guard<std::mutex> exitLock(workerExitMutex_);
+    if (IsShutdown()) {
+        HILOG_ERROR("taskpool:: worker added after shutdown, refused");
+        return false;
+    }
+    liveWorkers_++;
+    {
+        std::lock_guard<std::recursive_mutex> lock(workersMutex_);
+        workers_.insert(worker);
+        HILOG_DEBUG("taskpool:: a new worker has been added and the current num is %{public}zu",
+            workers_.size());
+    }
+    return true;
+}
+
+void TaskManager::NotifyWorkerExited()
+{
+    // The notify is inside the same lock: the exiting side's last access to the cv
+    // is ordered before the waiter can pass the predicate, so the members cannot
+    // be destroyed between the decrement and this notify.
+    std::lock_guard<std::mutex> lock(workerExitMutex_);
+    liveWorkers_--;
+    workerExitCv_.notify_all();
+}
+
+void TaskManager::WaitForWorkersExit()
+{
+    // Exit-wait upper bound: a worker executing a long task (user tasks may run
+    // for minutes, up to the 10-minute task timeout) must not hang the process
+    // exit, so the wait is bounded instead of unbounded. Well-behaved workers do
+    // not pay it: the predicate is woken by NotifyWorkerExited and the post-signal
+    // self-release chain (close handles, stop loop, engine teardown) completes
+    // far below this bound in practice.
+    constexpr auto WORKER_EXIT_WAIT = std::chrono::seconds(2); // 2: 2s
+    std::unique_lock<std::mutex> lock(workerExitMutex_);
+    if (workerExitCv_.wait_for(lock, WORKER_EXIT_WAIT, [this] { return liveWorkers_ == 0; })) {
+        return;
+    }
+    HILOG_ERROR("taskpool:: %{public}u worker(s) still alive after the exit wait, teardown continues",
+        liveWorkers_);
 }
 
 void TaskManager::NotifyWorkerRunning(Worker* worker)
@@ -1145,7 +1218,6 @@ void TaskManager::CreateWorkers(napi_env env, uint32_t num)
 {
     HILOG_DEBUG("taskpool:: CreateWorkers, num:%{public}u", num);
     for (uint32_t i = 0; i < num; i++) {
-        expandingCount_++;
         Worker::WorkerConstructor(env);
     }
     CountTraceForWorker();
