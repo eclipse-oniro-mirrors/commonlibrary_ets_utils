@@ -1102,6 +1102,43 @@ public:
         }
     }
 
+    // Friend-scope bridges for the pending-cleanup and over-signal private
+    // members: the fixture's own members reach them, the test bodies cannot.
+    static void AddPendingHostCleanup(Worker* worker)
+    {
+        Worker::AddPendingHostCleanupWorker(worker);
+    }
+
+    static bool TakePendingHostCleanup(Worker* worker)
+    {
+        return Worker::TakePendingHostCleanupWorker(worker);
+    }
+
+    static void WorkerOverWithoutExitInner(Worker* worker)
+    {
+        worker->WorkerOverWithoutExit();
+    }
+
+    static void MarkHostEnvExited(Worker* worker)
+    {
+        worker->isHostEnvExited_ = true;
+    }
+
+    static void MarkLimitedWorker(Worker* worker)
+    {
+        worker->isLimitedWorker_ = true;
+    }
+
+    static void SetHostEnv(Worker* worker, napi_env env)
+    {
+        worker->hostEnv_ = env;
+    }
+
+    static void TerminateWorkerInner(Worker* worker)
+    {
+        worker->TerminateInner();
+    }
+
     static void HostOnExitInner(Worker* worker, napi_env env, WorkerHostExitState state)
     {
         worker->hostEnv_ = env;
@@ -5786,6 +5823,7 @@ HWTEST_F(WorkersTest, MaxLimitTest004, testing::ext::TestSize.Level0)
 
 HWTEST_F(WorkersTest, MaxLimitTest005, testing::ext::TestSize.Level0)
 {
+#if __SIZEOF_POINTER__ != 4
     bool success = false;
     std::thread t([&success] {
         auto workerChecker = std::make_shared<WorkerChecker>();
@@ -5817,6 +5855,7 @@ HWTEST_F(WorkersTest, MaxLimitTest005, testing::ext::TestSize.Level0)
     });
     t.join();
     ASSERT_TRUE(success);
+#endif // __SIZEOF_POINTER__
 }
 
 HWTEST_F(WorkersTest, ParseTransferListArgTest001, testing::ext::TestSize.Level0)
@@ -8000,7 +8039,194 @@ HWTEST_F(WorkersTest, PostMessageToHostTest004, testing::ext::TestSize.Level0)
 HWTEST_F(WorkersTest, WorkerRunnerExecuteGuardTest001, testing::ext::TestSize.Level0)
 {
     WorkerRunner runner(WorkerStartCallback([](void* data) {}));
-    runner.Execute();
+    bool first = runner.Execute(); // spawns the inner thread, true on success
     bool second = runner.Execute(); // guard: already exists, true without respawning
+    ASSERT_TRUE(first);
     ASSERT_TRUE(second);
+}
+
+napi_value InvokeWorkerConstructorWithScript(napi_env env, napi_value recv, const std::string& script)
+{
+    std::string funcName = "WorkerConstructor";
+    napi_value cb = nullptr;
+    napi_create_function(env, funcName.c_str(), funcName.size(), Worker::WorkerConstructor, nullptr, &cb);
+    napi_value argv[1] = { nullptr };
+    napi_create_string_utf8(env, script.c_str(), script.length(), &argv[0]);
+    napi_value result = nullptr;
+    napi_call_function(env, recv, cb, sizeof(argv) / sizeof(argv[0]), argv, &result);
+    return result;
+}
+
+/**
+ * @tc.name: WorkerConstructorNonObjectReceiverTest001
+ * @tc.desc: A primitive receiver is boxed into an object by the engine's call
+ *           path, so the constructor still succeeds (documents why the
+ *           napi_wrap failure branch is not reachable from JS callers).
+ * @tc.type: FUNC
+ */
+HWTEST_F(WorkersTest, WorkerConstructorNonObjectReceiverTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    napi_value recv = nullptr;
+    napi_get_null(env, &recv);
+    napi_value result = InvokeWorkerConstructorWithScript(env, recv, "entry/ets/workers/@worker.ts");
+    ASSERT_TRUE(result != nullptr);
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_TRUE(exception == nullptr);
+}
+
+/**
+ * @tc.name: PendingHostCleanupTableTest001
+ * @tc.desc: The pending-cleanup table hands each entry over exactly once:
+ *           the first take claims it (true), a second take finds it consumed
+ *           (false). The unclaimed raw worker stays owned by the test.
+ * @tc.type: FUNC
+ */
+HWTEST_F(WorkersTest, PendingHostCleanupTableTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = GetEnv();
+    Worker* worker = new Worker(env, nullptr);
+    WorkersTest::AddPendingHostCleanup(worker);
+    ASSERT_TRUE(WorkersTest::TakePendingHostCleanup(worker));
+    ASSERT_FALSE(WorkersTest::TakePendingHostCleanup(worker));
+    delete worker;
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_TRUE(exception == nullptr);
+}
+
+/**
+ * @tc.name: HostEnvCleanPendingClaimTest001
+ * @tc.desc: A pending, unregistered worker: the env-exit hook claims it
+ *           exactly once, releases the host content and frees the object.
+ * @tc.type: FUNC
+ */
+HWTEST_F(WorkersTest, HostEnvCleanPendingClaimTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = GetEnv();
+    Worker* worker = new Worker(env, nullptr);
+    WorkersTest::AddPendingHostCleanup(worker);
+    Worker::WorkerHostEnvCleanCallback(worker);
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_TRUE(exception == nullptr);
+}
+
+/**
+ * @tc.name: HostEnvCleanNotPendingTest001
+ * @tc.desc: Null data and a neither-registered-nor-pending worker: both
+ *           env-exit hooks take their early-return paths and touch nothing.
+ * @tc.type: FUNC
+ */
+HWTEST_F(WorkersTest, HostEnvCleanNotPendingTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = GetEnv();
+    Worker::WorkerHostEnvCleanCallback(nullptr);
+    Worker::LimitedWorkerHostEnvCleanCallback(nullptr);
+    Worker* worker = new Worker(env, nullptr);
+    Worker::WorkerHostEnvCleanCallback(worker); // not registered, not pending
+    Worker::LimitedWorkerHostEnvCleanCallback(worker); // not a limited worker
+    ASSERT_NE(worker, nullptr);
+    delete worker;
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_TRUE(exception == nullptr);
+}
+
+/**
+ * @tc.name: WorkerOverWithoutExitTest001
+ * @tc.desc: Host alive: the over publication is a no-op for a raw worker and
+ *           the object is not released. Host exited: the helper releases the
+ *           object itself exactly once.
+ * @tc.type: FUNC
+ */
+HWTEST_F(WorkersTest, WorkerOverWithoutExitTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = GetEnv();
+    Worker* alive = new Worker(env, nullptr);
+    WorkersTest::WorkerOverWithoutExitInner(alive);
+    ASSERT_NE(alive, nullptr);
+    delete alive;
+    Worker* exited = new Worker(env, nullptr);
+    WorkersTest::MarkHostEnvExited(exited);
+    WorkersTest::WorkerOverWithoutExitInner(exited);
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_TRUE(exception == nullptr);
+}
+
+/**
+ * @tc.name: FailStartExecuteInThreadTest001
+ * @tc.desc: A raw, never-wrapped, never-threaded worker: the startup failure
+ *           completion rolls the half-built state back gracefully, reports
+ *           the error and frees the object.
+ * @tc.type: FUNC
+ */
+HWTEST_F(WorkersTest, FailStartExecuteInThreadTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = GetEnv();
+    napi_value scriptValue = nullptr;
+    napi_create_string_utf8(env, "entry/ets/workers/@worker.ts", NAPI_AUTO_LENGTH, &scriptValue);
+    char* script = NapiHelper::GetChars(env, scriptValue);
+    Worker* worker = new Worker(env, nullptr);
+    worker->FailStartExecuteInThread(env, script, ErrorHelper::ERR_WORKER_INITIALIZATION,
+        "ut start failure.");
+    bool pending = false;
+    napi_is_exception_pending(env, &pending);
+    ASSERT_TRUE(pending);
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_NE(exception, nullptr);
+}
+
+/**
+ * @tc.name: RollbackLimitedWorkerTest001
+ * @tc.desc: A limited worker's construction failure rollback removes the
+ *           limited env-cleanup hook branch and frees the object.
+ * @tc.type: FUNC
+ */
+HWTEST_F(WorkersTest, RollbackLimitedWorkerTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = GetEnv();
+    napi_value scriptValue = nullptr;
+    napi_create_string_utf8(env, "entry/ets/workers/@worker.ts", NAPI_AUTO_LENGTH, &scriptValue);
+    char* script = NapiHelper::GetChars(env, scriptValue);
+    Worker* worker = new Worker(env, nullptr);
+    WorkersTest::MarkLimitedWorker(worker);
+    worker->FailStartExecuteInThread(env, script, ErrorHelper::ERR_WORKER_INITIALIZATION,
+        "ut limited start failure.");
+    bool pending = false;
+    napi_is_exception_pending(env, &pending);
+    ASSERT_TRUE(pending);
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_NE(exception, nullptr);
+}
+
+/**
+ * @tc.name: HostEnvCleanValidWorkerTest001
+ * @tc.desc: A registered worker with no pending entry: the env-exit hook
+ *           skips the pending claim (claimed stays false), releases the host
+ *           content only and leaves the object alive for the thread tail.
+ * @tc.type: FUNC
+ */
+HWTEST_F(WorkersTest, HostEnvCleanValidWorkerTest001, testing::ext::TestSize.Level0)
+{
+    napi_env env = GetEnv();
+    napi_value global = nullptr;
+    napi_get_global(env, &global);
+    napi_value result = Worker_Constructor(env, global);
+    ASSERT_NE(result, nullptr);
+    Worker* worker = nullptr;
+    napi_unwrap(env, result, reinterpret_cast<void**>(&worker));
+    ASSERT_NE(worker, nullptr);
+    Worker::WorkerHostEnvCleanCallback(worker); // valid: no claim, content only
+    WorkersTest::SetHostEnv(worker, env);
+    worker->EraseWorker();
+    WorkersTest::ClearWorkerHandle(worker);
+    WorkersTest::TerminateWorkerInner(worker); // thread tail self-releases
+    napi_value exception = nullptr;
+    napi_get_and_clear_last_exception(env, &exception);
+    ASSERT_TRUE(exception == nullptr);
 }

@@ -43,6 +43,27 @@ static std::list<Worker *> g_workers;
 static std::mutex g_workersMutex;
 static std::list<Worker *> g_limitedworkers;
 static std::mutex g_limitedworkersMutex;
+static std::list<Worker *> g_pendingHostCleanupWorkers;
+static std::mutex g_pendingHostCleanupMutex;
+
+void Worker::AddPendingHostCleanupWorker(Worker* worker)
+{
+    std::lock_guard<std::mutex> lock(g_pendingHostCleanupMutex);
+    g_pendingHostCleanupWorkers.push_back(worker);
+}
+
+// Consumes the pending entry exactly once: only the caller that takes the
+// worker off the list owns the final host-thread cleanup.
+bool Worker::TakePendingHostCleanupWorker(Worker* worker)
+{
+    std::lock_guard<std::mutex> lock(g_pendingHostCleanupMutex);
+    auto it = std::find(g_pendingHostCleanupWorkers.begin(), g_pendingHostCleanupWorkers.end(), worker);
+    if (it == g_pendingHostCleanupWorkers.end()) {
+        return false;
+    }
+    g_pendingHostCleanupWorkers.erase(it);
+    return true;
+}
 static constexpr uint32_t WORKER_TYPE = 1;
 static constexpr uint8_t BEGIN_INDEX_OF_ARGUMENTS = 2;
 static constexpr uint32_t DEFAULT_TIMEOUT = 5000;
@@ -386,8 +407,9 @@ napi_value Worker::Constructor(napi_env env, napi_callback_info cbinfo, bool lim
     // 3. execute in thread
     char* script = NapiHelper::GetChars(env, args[0]);
     if (script == nullptr) {
-        WorkerManager::DecrementWorkerCount(worker->workerType_);
         HILOG_ERROR("worker:: the file path is invaild, maybe path is null");
+        worker->EraseWorker();
+        delete worker;
         ErrorHelper::ThrowError(env, ErrorHelper::ERR_WORKER_INVALID_FILEPATH,
             "the file path is invaild, maybe path is null.");
         return nullptr;
@@ -399,10 +421,13 @@ napi_value Worker::Constructor(napi_env env, napi_callback_info cbinfo, bool lim
     }
     napi_status status = napi_wrap(env, thisVar, worker, WorkerDestructor, nullptr, &worker->workerRef_);
     if (status != napi_ok) {
-        WorkerManager::DecrementWorkerCount(worker->workerType_);
         HILOG_ERROR("worker::Constructor napi_wrap return value is %{public}d", status);
         WorkerDestructor(env, worker, nullptr);
         CloseHelp::DeletePointer(script, true);
+        NapiHelper::DeleteReference(env, worker->workerRef_);
+        worker->workerRef_ = nullptr;
+        worker->EraseWorker();
+        delete worker;
         return nullptr;
     }
 
@@ -450,6 +475,26 @@ void Worker::WorkerDestructor(napi_env env, void *data, void *hint)
     worker->TerminateInner();
 }
 
+void Worker::RollbackFailedConstruction(napi_env env)
+{
+    if (isLimitedWorker_) {
+        napi_remove_env_cleanup_hook(env, LimitedWorkerHostEnvCleanCallback, this);
+    } else {
+        napi_remove_env_cleanup_hook(env, WorkerHostEnvCleanCallback, this);
+    }
+    std::lock_guard<std::recursive_mutex> lock(liveStatusLock_);
+    ReleaseHostThreadContent(); // still ACTIVE: removes the wrap and its reference
+    UpdateHostState(INACTIVE);
+#if defined(ENABLE_WORKER_EVENTHANDLER)
+    if (!isMainThreadWorker_ || isLimitedWorker_) {
+        CloseHostHandle();
+    }
+#else
+    CloseHostHandle();
+#endif
+    EraseWorker();
+}
+
 void Worker::WorkerHostEnvCleanCallback(void* data)
 {
     Worker* worker = static_cast<Worker*>(data);
@@ -457,11 +502,32 @@ void Worker::WorkerHostEnvCleanCallback(void* data)
         HILOG_INFO("worker:: worker is nullptr when host env exit.");
         return;
     }
-    if (!IsValidWorker(worker)) {
-        HILOG_INFO("worker:: worker is terminated when host env exit.");
-        return;
+    // The declined-post handoff (EraseWorker + AddPendingHostCleanupWorker) runs
+    // under liveStatusLock_ (through IsPublishWorkerOverSignal): the lookup and
+    // the pending claim below must sit in the same protocol, so this decision
+    // cannot interleave between those two steps. The claimed object is,
+    // however, destroyed OUTSIDE the guard: liveStatusLock_ is a member of
+    // the worker being deleted, so a guard must never outlive it.
+    bool claimed = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(worker->liveStatusLock_);
+        if (!IsValidWorker(worker)) {
+            claimed = TakePendingHostCleanupWorker(worker);
+            if (!claimed) {
+                HILOG_INFO("worker:: worker is terminated when host env exit.");
+                return;
+            }
+        }
     }
     HostEnvCleanCallbackInner(worker);
+    if (claimed) {
+        // The host over-callback was declined and the registration is already
+        // erased: this env-exit hook is the only remaining host-thread entry,
+        // and it runs exactly once. Release the host content (the wrap
+        // reference included, so no finalizer can run afterwards) and free
+        // the object here.
+        delete worker;
+    }
 }
 
 void Worker::LimitedWorkerHostEnvCleanCallback(void* data)
@@ -1563,14 +1629,21 @@ void Worker::ClearGlobalCallObject()
     globalCallObjects_.clear();
 }
 
+void Worker::FailStartExecuteInThread(napi_env env, const char* script, int32_t errCode, const char* message)
+{
+    RollbackFailedConstruction(env);
+    CloseHelp::DeletePointer(script, true);
+    ErrorHelper::ThrowError(env, errCode, message);
+    delete this;
+}
+
 void Worker::StartExecuteInThread(napi_env env, const char* script)
 {
     HILOG_DEBUG("worker:: Start execute in the thread!");
     // 1. init hostHandle in host loop
     uv_loop_t* loop = NapiHelper::GetLibUV(env);
     if (loop == nullptr) {
-        ErrorHelper::ThrowError(env, ErrorHelper::ERR_WORKER_NOT_RUNNING, "engine loop is null");
-        CloseHelp::DeletePointer(script, true);
+        FailStartExecuteInThread(env, script, ErrorHelper::ERR_WORKER_NOT_RUNNING, "engine loop is null");
         return;
     }
     GetContainerScopeId(env);
@@ -1601,10 +1674,8 @@ void Worker::StartExecuteInThread(napi_env env, const char* script)
     if (!isBundle) {
         if (!PathHelper::CheckWorkerPath(env, script_, fileName_, isRelativePath_)) {
             DealHostHandle();
-            EraseWorker();
             HILOG_ERROR("worker:: the file path is invaild, can't find the file : %{public}s.", script);
-            CloseHelp::DeletePointer(script, true);
-            ErrorHelper::ThrowError(env, ErrorHelper::ERR_WORKER_INVALID_FILEPATH,
+            FailStartExecuteInThread(env, script, ErrorHelper::ERR_WORKER_INVALID_FILEPATH,
                 "the file path is invaild, can't find the file.");
             return;
         }
@@ -1615,7 +1686,11 @@ void Worker::StartExecuteInThread(napi_env env, const char* script)
         runner_ = std::make_unique<WorkerRunner>(WorkerStartCallback(ExecuteInThread, this));
     }
     if (runner_) {
-        runner_->Execute(); // start a new thread
+        if (!runner_->Execute()) { // thread creation failed
+            FailStartExecuteInThread(env, script, ErrorHelper::ERR_WORKER_INITIALIZATION,
+                "create worker thread failed.");
+            return;
+        }
     } else {
         HILOG_ERROR("runner_ is nullptr");
     }
@@ -1676,6 +1751,7 @@ void Worker::ExecuteInThread(const void* data)
     uv_loop_t* loop = worker->GetWorkerLoop();
     if (loop == nullptr) {
         HILOG_FATAL("worker:: Worker loop is nullptr");
+        worker->ReleaseWorkerThreadContent();
         worker->WorkerOverWithoutExit();
         return;
     }
@@ -2349,7 +2425,13 @@ void Worker::PublishWorkerOverSignal()
     }
 #if defined(ENABLE_WORKER_EVENTHANDLER)
     if (isMainThreadWorker_ && !isLimitedWorker_) {
-        PostWorkerOverTask();
+        if (!PostWorkerOverTask()) {
+            HILOG_ERROR("worker:: post worker over task failed");
+            runner_.reset();
+            EraseWorker();
+            AddPendingHostCleanupWorker(this);
+            return;
+        }
     } else {
         ConcurrentHelper::UvCheckAndAsyncSend(hostOnExitSignal_);
     }
@@ -2360,7 +2442,7 @@ void Worker::PublishWorkerOverSignal()
 }
 
 #if defined(ENABLE_WORKER_EVENTHANDLER)
-void Worker::PostWorkerOverTask()
+bool Worker::PostWorkerOverTask()
 {
     std::weak_ptr<WorkerWrapper> weak = workerWrapper_;
 
@@ -2374,7 +2456,7 @@ void Worker::PostWorkerOverTask()
             HILOG_INFO("worker:: worker is null.");
         }
     };
-    GetMainThreadHandler()->PostTask(hostOnOverSignalTask, "WorkerHostOnOverSignalTask",
+    return GetMainThreadHandler()->PostTask(hostOnOverSignalTask, "WorkerHostOnOverSignalTask",
         0, OHOS::AppExecFwk::EventQueue::Priority::HIGH);
 }
 
@@ -3311,7 +3393,9 @@ void Worker::HostOnExitInner()
 void Worker::WorkerOverWithoutExit()
 {
     needOnExitCallback_ = false;
-    IsPublishWorkerOverSignal();
+    if (!IsPublishWorkerOverSignal()) {
+        CloseHelp::DeletePointer(this, false);
+    }
 }
 
 napi_value Worker::PostMessageAtFrontToHost(napi_env env, napi_callback_info cbinfo)

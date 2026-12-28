@@ -55,6 +55,8 @@ bool Thread::Start()
     if (ret == 0) {
         started_ = true;
     }
-    return ret != 0;
+    // Returns true when the thread was successfully started (false reports the
+    // creation failure so the caller can roll the worker startup back).
+    return ret == 0;
 }
 }  // namespace Commonlibrary::Concurrent::WorkerModule

@@ -429,6 +429,8 @@ public:
     static void WorkerThrowError(napi_env env, int32_t errCode, const char* errMessage = nullptr);
 
     static void WorkerDestructor(napi_env env, void* data, void* hint);
+    void RollbackFailedConstruction(napi_env env);
+    void FailStartExecuteInThread(napi_env env, const char* script, int32_t errCode, const char* message);
     static void WorkerHostEnvCleanCallback(void* data);
     static void LimitedWorkerHostEnvCleanCallback(void* data);
 
@@ -604,7 +606,7 @@ private:
     void CloseWorkerCallback();
     void CloseHostCallback();
 
-    void PostWorkerOverTask();
+    bool PostWorkerOverTask();
     void PostWorkerErrorTask();
     void PostWorkerExceptionTask();
     void PostWorkerMessageTask(WorkerEventPriority priority = WorkerEventPriority::HIGH);
@@ -612,6 +614,8 @@ private:
     static bool IsValidWorker(Worker* worker);
     static bool IsValidLimitedWorker(Worker* limitedWorker);
     static void HostEnvCleanCallbackInner(Worker* worker);
+    static void AddPendingHostCleanupWorker(Worker* worker);
+    static bool TakePendingHostCleanupWorker(Worker* worker);
 
     void InitHostHandle(uv_loop_t* loop);
     void CloseHostHandle();

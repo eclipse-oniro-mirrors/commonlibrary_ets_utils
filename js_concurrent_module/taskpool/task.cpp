@@ -1852,12 +1852,16 @@ void Task::DiscardAsyncRunnerTask(DiscardTaskMessage* message)
             }
             task->DiscardInner(message);
         };
-        TaskManager::GetInstance().PostTask(onDiscardTask, "TaskOnDiscardTask", Priority::DEFAULT);
+        if (!TaskManager::GetInstance().PostTask(onDiscardTask, "TaskOnDiscardTask", Priority::DEFAULT)) {
+            CloseHelp::DeletePointer(message, false);
+        }
     } else {
         std::lock_guard<std::recursive_mutex> lock(taskMutex_);
         if (ConcurrentHelper::IsUvActive(onStartDiscardSignal_)) {
             onStartDiscardSignal_->data = message;
             uv_async_send(onStartDiscardSignal_);
+        } else {
+            CloseHelp::DeletePointer(message, false);
         }
     }
 #else
@@ -1865,6 +1869,8 @@ void Task::DiscardAsyncRunnerTask(DiscardTaskMessage* message)
     if (ConcurrentHelper::IsUvActive(onStartDiscardSignal_)) {
         onStartDiscardSignal_->data = message;
         uv_async_send(onStartDiscardSignal_);
+    } else {
+        CloseHelp::DeletePointer(message, false);
     }
 #endif
 }
