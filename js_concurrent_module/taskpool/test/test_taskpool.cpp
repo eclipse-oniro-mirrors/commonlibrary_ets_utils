@@ -9888,3 +9888,29 @@ HWTEST_F(NativeEngineTest, TaskpoolTest453, testing::ext::TestSize.Level0)
 {
     ASSERT_TRUE(NativeEngineTest::TryTriggerExpandStoppingAndStopLoopBody());
 }
+
+/**
+ * @tc.name: TaskpoolTest454
+ * @tc.desc: Discarding an async runner task whose discard signal was never
+ *           initialized releases the message in place (the inactive-handle path
+ *           of Task::DiscardAsyncRunnerTask) without crashing or corrupting
+ *           the task.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, TaskpoolTest454, testing::ext::TestSize.Level0)
+{
+    napi_env env = (napi_env)engine_;
+    napi_value obj = CreateTaskObject(env, TaskType::ASYNCRUNNER_TASK);
+    Task* task = nullptr;
+    napi_unwrap(env, obj, reinterpret_cast<void**>(&task));
+    ASSERT_NE(task, nullptr);
+    ASSERT_TRUE(task->IsAsyncRunnerTask());
+    task->SetValid(true);
+    task->isMainThreadTask_ = false;
+    ConcurrentHelper::UvHandleClose(task->onStartDiscardSignal_);
+    ASSERT_TRUE(task->onStartDiscardSignal_ == nullptr);
+    DiscardTaskMessage* message = new DiscardTaskMessage(env, task->GetTaskId(), 0, false);
+    task->DiscardAsyncRunnerTask(message);
+    DiscardTaskMessage* again = new DiscardTaskMessage(env, task->GetTaskId(), 0, false);
+    task->DiscardAsyncRunnerTask(again);
+}
