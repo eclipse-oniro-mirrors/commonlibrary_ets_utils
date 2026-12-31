@@ -787,6 +787,9 @@ namespace OHOS::Util {
         stdDecodeInfo_->sinputDecode = inputDecode;
         stdDecodeInfo_->slength = length;
         stdDecodeInfo_->valueType = valueType;
+        napi_valuetype srcType = napi_undefined;
+        napi_typeof(env, src, &srcType);
+        stdDecodeInfo_->ownInput = (srcType == napi_valuetype::napi_string);
         napi_create_reference(env, src, 1, &stdDecodeInfo_->srcRef);
         napi_create_promise(env, &stdDecodeInfo_->deferred, &stdDecodeInfo_->promise);
         napi_create_string_utf8(env, "ReadStdDecode", NAPI_AUTO_LENGTH, &resourceName);
@@ -940,6 +943,27 @@ namespace OHOS::Util {
         unsigned char *rets = DecodeAchieves(env, stdDecodeInfo);
         stdDecodeInfo->sinputDecoding = rets;
     }
+    void Base64::ReleaseDecodeInfo(napi_env env, DecodeInfo *info, napi_handle_scope scope)
+    {
+        napi_delete_async_work(env, info->worker);
+        napi_delete_reference(env, info->srcRef);
+        if (scope != nullptr) {
+            napi_close_handle_scope(env, scope);
+        }
+        if (info->ownInput) {
+            FreeMemory(info->sinputDecode);
+        }
+        delete[] info->sinputDecoding;
+        delete info;
+    }
+
+    void Base64::RejectDecode(napi_env env, DecodeInfo *info, napi_handle_scope scope, const char *message)
+    {
+        napi_value error = Tools::ErrorHelper::CreateError(env, TYPE_ERROR_CODE, message);
+        napi_reject_deferred(env, info->deferred, error);
+        ReleaseDecodeInfo(env, info, scope);
+    }
+
     void Base64::EndStdDecode(napi_env env, napi_status status, void *buffer)
     {
         auto stdDecodeInfo = reinterpret_cast<DecodeInfo*>(buffer);
@@ -947,14 +971,9 @@ namespace OHOS::Util {
         napi_handle_scope scope = nullptr;
         napi_open_handle_scope(env, &scope);
         if (scope == nullptr) {
-            napi_value error = Tools::ErrorHelper::CreateError(env, TYPE_ERROR_CODE,
+            RejectDecode(env, stdDecodeInfo, nullptr,
                 "Parameter error. Param[0] type mismatch. Expected: valid input, Actual: mismatched data. "
                 "scope creation failed");
-            napi_reject_deferred(env, stdDecodeInfo->deferred, error);
-            napi_delete_async_work(env, stdDecodeInfo->worker);
-            napi_delete_reference(env, stdDecodeInfo->srcRef);
-            delete[] stdDecodeInfo->sinputDecoding;
-            delete stdDecodeInfo;
             return;
         }
         napi_value arrayBuffer = nullptr;
@@ -963,26 +982,15 @@ namespace OHOS::Util {
         if (memcpy_s(data, bufferSize,
             reinterpret_cast<const void*>(stdDecodeInfo->sinputDecoding), bufferSize) != EOK) {
             HILOG_ERROR("Base64:: copy ret to arraybuffer error");
-            const char* errMessage =
+            RejectDecode(env, stdDecodeInfo, scope,
                 "Parameter error. Param[0] type mismatch. Expected: string, Actual: mismatched data. "
-                "The type of the parameter must be a string and must be valid and legal";
-            napi_value error = Tools::ErrorHelper::CreateError(env, TYPE_ERROR_CODE, errMessage);
-            napi_reject_deferred(env, stdDecodeInfo->deferred, error);
-            napi_delete_async_work(env, stdDecodeInfo->worker);
-            napi_delete_reference(env, stdDecodeInfo->srcRef);
-            napi_close_handle_scope(env, scope);
-            delete[] stdDecodeInfo->sinputDecoding;
-            delete stdDecodeInfo;
+                "The type of the parameter must be a string and must be valid and legal");
             return;
         }
         napi_value result = nullptr;
         napi_create_typedarray(env, napi_uint8_array, bufferSize, arrayBuffer, 0, &result);
         napi_resolve_deferred(env, stdDecodeInfo->deferred, result);
-        napi_delete_async_work(env, stdDecodeInfo->worker);
-        napi_delete_reference(env, stdDecodeInfo->srcRef);
-        napi_close_handle_scope(env, scope);
-        delete[] stdDecodeInfo->sinputDecoding;
-        delete stdDecodeInfo;
+        ReleaseDecodeInfo(env, stdDecodeInfo, scope);
     }
 
     /* Memory cleanup function */

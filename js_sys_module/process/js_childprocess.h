@@ -33,7 +33,8 @@ namespace OHOS::JsSysModule::Process {
         std::mutex dataMutex {};
         std::shared_ptr<std::atomic<bool>> isNeedRun;
         int64_t maxBuffSize {};
-        int fd {};
+        int fd {-1};
+        bool fdClaimed {false};
         int pid {};
     };
 
@@ -139,6 +140,8 @@ namespace OHOS::JsSysModule::Process {
 
     private:
         static void ReadStdData(napi_env env, void* data);
+        static bool WaitStdioReadable(const StdInfo& stdInfo);
+        static bool ReadStdioChunk(StdInfo& stdInfo, char* buffer, bool& discarding);
         static void EndStdioWork(napi_env env, napi_status status, void* buffer);
         static void TimeoutListener(napi_env env, void* data);
         std::string RequireStrValue(napi_env env, const napi_value strValue);
@@ -148,8 +151,9 @@ namespace OHOS::JsSysModule::Process {
         void ExecChild(const std::string& command);
         void StartTimeoutWork(napi_env env);
         std::shared_ptr<StdInfo> MakeStdInfo(int fd);
-        void QueueStdioWork(napi_env env, const std::shared_ptr<StdInfo>& info, const char* name,
+        bool QueueStdioWork(napi_env env, const std::shared_ptr<StdInfo>& info, const char* name,
             napi_async_execute_callback execute, napi_async_complete_callback complete);
+        static void CloseFd(int& fd);
         napi_value ResolveStdOutput(napi_env env, const std::shared_ptr<StdInfo>& info) const;
 
         std::shared_ptr<OptionsInfo> optionsInfo_ {nullptr};
@@ -157,8 +161,8 @@ namespace OHOS::JsSysModule::Process {
         std::shared_ptr<StdInfo> stdErrInfo_ {nullptr};
 
         int exitCode_ {};
-        int stdOutFd_[2] {};
-        int stdErrFd_[2] {};
+        int stdOutFd_[2] {-1, -1};
+        int stdErrFd_[2] {-1, -1};
         int ppid_ {};
         pid_t pid_ {};
 

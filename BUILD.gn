@@ -36,6 +36,7 @@ group("ets_utils_host_unittest") {
       "//commonlibrary/ets_utils/js_sys_module/console/test:test_console_unittest($host_toolchain)",
       "//commonlibrary/ets_utils/js_sys_module/timer/test:test_timer_unittest($host_toolchain)",
       "//commonlibrary/ets_utils/js_sys_module/test:test_process_unittest($host_toolchain)",
+      "//commonlibrary/ets_utils/js_sys_module/test:unittest($host_toolchain)",
       "//commonlibrary/ets_utils/js_util_module/util/test:test_util_unittest($host_toolchain)",
     ]
   }

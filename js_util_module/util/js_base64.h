@@ -62,6 +62,7 @@ namespace OHOS::Util {
         size_t retLen = 0;
         napi_ref srcRef = nullptr;
         Type valueType = BASIC;
+        bool ownInput = false; // true when sinputDecode is heap-allocated by us (string input path)
     };
 
     enum ConverterFlags {
@@ -165,6 +166,8 @@ namespace OHOS::Util {
         static void EndStdEncodeToString(napi_env env, napi_status status, void *buffer);
         static void ReadStdDecode(napi_env env, void *data);
         static void EndStdDecode(napi_env env, napi_status status, void *buffer);
+        static void ReleaseDecodeInfo(napi_env env, DecodeInfo *info, napi_handle_scope scope);
+        static void RejectDecode(napi_env env, DecodeInfo *info, napi_handle_scope scope, const char *message);
         unsigned char *EncodeAchieveInner(const unsigned char *input, unsigned char *ret,
                                           const char *searchArray, size_t inputLen, Type valueType);
         bool DecodeSyncInner(napi_env env, napi_value src, Type valueType);

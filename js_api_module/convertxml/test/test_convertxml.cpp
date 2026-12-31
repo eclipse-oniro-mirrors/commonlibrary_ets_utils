@@ -1045,3 +1045,63 @@ HWTEST_F(NativeEngineTest, DealCDataInfo002, testing::ext::TestSize.Level1)
     CxmlTest::DealCDataInfo(env, flag, curNode);
     ASSERT_TRUE(flag);
 }
+
+/* @tc.name: ConvertXmlRootNullTest001
+ * @tc.desc: Convert an xml without root element (declaration only) must not crash,
+ *           whether the parse result falls into the !doc branch or the null-root branch.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, ConvertXmlRootNullTest001, testing::ext::TestSize.Level1)
+{
+    napi_env env = (napi_env)engine_;
+    ConvertXml *convertXml = new ConvertXml(env);
+    // Declaration only, no root element: xmlDocGetRootElement may return nullptr depending on
+    // libxml2 version/parse flags. GetPrevNodeList/GetXMLInfo must not dereference it.
+    std::string xmlStr = "<?xml version=\"1.0\" encoding=\"utf-8\"?>";
+    napi_value jsObj = nullptr;
+    jsObj = convertXml->Convert(env, xmlStr, false, false);
+    EXPECT_NE(jsObj, nullptr);
+    jsObj = convertXml->Convert(env, xmlStr, false, true); // isLarge path (xmlReadMemory + XML_PARSE_HUGE)
+    EXPECT_NE(jsObj, nullptr);
+    jsObj = convertXml->Convert(env, xmlStr, false, false, true); // isFast path
+    EXPECT_NE(jsObj, nullptr);
+    delete convertXml;
+}
+
+/* @tc.name: FillXmlResultNullDocTest001
+ * @tc.desc: FillXmlResult with a null doc must skip the version/encoding/root handling and
+ *           still return a usable object (null-doc guard branch).
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, FillXmlResultNullDocTest001, testing::ext::TestSize.Level1)
+{
+    napi_env env = (napi_env)engine_;
+    ConvertXml *convertXml = new ConvertXml(env);
+    napi_value object = nullptr;
+    ASSERT_EQ(napi_create_object(env, &object), napi_ok);
+    CxmlTest::CallFillXmlResultNullDoc(env, *convertXml, object);
+    EXPECT_NE(object, nullptr);
+    napi_valuetype valueType = napi_undefined;
+    napi_typeof(env, object, &valueType);
+    EXPECT_EQ(valueType, napi_object);
+    delete convertXml;
+}
+
+/* @tc.name: FillXmlResultNoVersionTest001
+ * @tc.desc: FillXmlResult with a doc that has no version and no encoding exercises the null
+ *           version/encoding guards without touching the root traversal.
+ * @tc.type: FUNC
+ */
+HWTEST_F(NativeEngineTest, FillXmlResultNoVersionTest001, testing::ext::TestSize.Level1)
+{
+    napi_env env = (napi_env)engine_;
+    ConvertXml *convertXml = new ConvertXml(env);
+    napi_value object = nullptr;
+    ASSERT_EQ(napi_create_object(env, &object), napi_ok);
+    CxmlTest::CallFillXmlResultNoVersion(env, *convertXml, object);
+    EXPECT_NE(object, nullptr);
+    napi_valuetype valueType = napi_undefined;
+    napi_typeof(env, object, &valueType);
+    EXPECT_EQ(valueType, napi_object);
+    delete convertXml;
+}

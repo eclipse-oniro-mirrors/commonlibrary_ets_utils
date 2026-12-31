@@ -237,18 +237,21 @@ namespace OHOS::JsSysModule::Process {
             HILOG_ERROR("Process:: function is nullptr");
             return;
         }
+        if (result.empty()) {
+            HILOG_ERROR("Process:: empty event");
+            return;
+        }
+        if (g_events.find(result) == std::string::npos) {
+            HILOG_ERROR("Process:: illegal event");
+            return;
+        }
         napi_ref myCallRef = nullptr;
         napi_status status = napi_create_reference(env, function, 1, &myCallRef);
         if (status != napi_ok) {
             HILOG_ERROR("Process:: napi_create_reference is failed");
             return;
         }
-        if (!result.empty()) {
-            size_t pos = g_events.find(result);
-            if (pos == std::string::npos) {
-                HILOG_ERROR("Process:: illegal event");
-                return;
-            }
+        {
             std::unique_lock<std::mutex> lock(g_sharedTimedMutex);
             eventMap.insert(std::make_pair(result, myCallRef));
         }
